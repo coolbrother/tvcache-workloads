@@ -202,3 +202,12 @@ def test_tool_rejects_bad_arguments_without_running_anything(stub_verl, monkeypa
     no_task = types.SimpleNamespace(tools_kwargs={}, extra_fields={})
     response, _, _ = asyncio.run(bash.execute("i", {"command": "ls"}, agent_data=no_task))
     assert "task_id" in response.text and executors == []
+
+
+def test_dataset_skips_snapshot_task_dirs(tmp_path):
+    # The manager's snapshot/restore copies (<task>_<uuid4>) that a run cut
+    # off by its time limit leaves next to the real task directories.
+    for name in ("build-stp", "build-stp_1957b802-7a7d-4d71-83cb-8028fabe77f6", "my_task"):
+        (tmp_path / name).mkdir()
+        (tmp_path / name / "task.yaml").write_text("instruction: Build it.\n")
+    assert [r["extra_info"]["task_id"] for r in task_rows(tmp_path)] == ["build-stp", "my_task"]
