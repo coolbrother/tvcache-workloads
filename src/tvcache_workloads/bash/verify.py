@@ -123,6 +123,22 @@ class VerifiableSandbox(TerminalBenchSandbox):
             root_image_id=tb_task_name(self.task_name),
         ).to_dict()
 
+    async def equals(self, other: "VerifiableSandbox") -> bool:
+        """Whether two live sandboxes hold the same state: the strict digest
+        components (filesystem under watch_roots, cwd, exported variables) all
+        match. Graph contraction calls this on throwaway sandboxes; the probe
+        it runs is read-only."""
+        mine, theirs = await self.state_digest(), await other.state_digest()
+
+        def strict(digest: dict) -> dict:
+            return {
+                name: component["hash"]
+                for name, component in digest["components"].items()
+                if component.get("strict", True)
+            }
+
+        return strict(mine) == strict(theirs)
+
 
 class BashAdapter(WorkloadAdapter):
     """What every Bash workload shares: calls rebuilt from cache keys, and

@@ -48,6 +48,12 @@ class CacheSettings:
     # Seconds of un-snapshotted runtime before a snapshot. None keeps tvclient's
     # adaptive policy (a multiple of the measured fork cost).
     snapshot_threshold: Optional[float] = None
+    # "baseline" (exact cache) or "contraction" (also embeds each executed
+    # stateful call so the server can find similar siblings to merge).
+    method: str = "baseline"
+    embedder: str = "sentence-transformers/all-MiniLM-L6-v2"
+    # Port of the sidecar's control server; set = take sandboxes from its fork bank.
+    control_port: Optional[int] = None
 
     @staticmethod
     def from_config(config: dict) -> "CacheSettings":
@@ -67,6 +73,9 @@ class CacheSettings:
             "trace_dir": get("trace_dir", "TVCACHE_TRACE_DIR"),
             "max_output_chars": get("max_output_chars", "TVCACHE_MAX_OUTPUT_CHARS", int),
             "snapshot_threshold": get("snapshot_threshold", "TVCACHE_SNAPSHOT_THRESHOLD", float),
+            "method": get("method", "TVCACHE_METHOD"),
+            "embedder": get("embedder", "TVCACHE_EMBEDDER"),
+            "control_port": get("control_port", "TVCACHE_CONTROL_PORT", int),
         }
         return CacheSettings(**{k: v for k, v in values.items() if v is not None})
 
@@ -75,6 +84,28 @@ class CacheSettings:
 
 
 _recorder = None
+_embedder_set = False
+_fork_bank = None
+
+
+def _ensure_embedder(model_name: str) -> None:
+    """One embedder per worker process, loaded on first use (on CPU: rollout
+    workers hold no GPU)."""
+    global _embedder_set
+    if not _embedder_set:
+        from tvclient import SentenceTransformerEmbedder, set_embedder
+
+        set_embedder(SentenceTransformerEmbedder(model_name))
+        _embedder_set = True
+
+
+def _remote_fork_bank():
+    global _fork_bank
+    if _fork_bank is None:
+        from tvcache_workloads.bash.control import RemoteForkGenerator
+
+        _fork_bank = RemoteForkGenerator()
+    return _fork_bank
 
 
 def _trace_recorder(trace_dir: str):
@@ -134,6 +165,11 @@ def make_session(task: str, settings: CacheSettings) -> RolloutSession:
         )
     )
     extra = {"observer": _trace_recorder(settings.trace_dir)} if settings.trace_dir else {}
+    if settings.method not in ("baseline", "contraction"):
+        raise ValueError(f"TVCACHE_METHOD must be baseline or contraction, not {settings.method!r}")
+    if settings.method == "contraction":
+        _ensure_embedder(settings.embedder)
+        extra["embed_tool_calls"] = True
     if settings.snapshot_threshold is not None:
         extra.update(adaptive=False, fixed_threshold_seconds=settings.snapshot_threshold)
     executor = TvcacheToolExecutor(
@@ -144,6 +180,8 @@ def make_session(task: str, settings: CacheSettings) -> RolloutSession:
     # across concurrent rollouts); set directly, since set_rollout_id() opens
     # a log file per rollout.
     executor.rollout_id = uuid.uuid4().hex
+    if settings.control_port is not None:
+        executor.set_fork_bank(_remote_fork_bank())
     return RolloutSession(task, executor)
 
 

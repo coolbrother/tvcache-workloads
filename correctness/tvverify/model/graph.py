@@ -30,6 +30,7 @@ class GNode:
     hits: int = 0
     lpm_hits: int = 0
     path: List[str] = field(default_factory=list)  # the calls from the root to this node
+    aliases: int = 1  # calls merged into this node by graph contraction (1 = not merged)
 
 
 @dataclass
@@ -57,6 +58,25 @@ class GraphExport:
         return {label: self.nodes[child] for label, child in self.edges.get(node_id, {}).items()}
 
 
+def child_edges(node: dict):
+    """(label, child, value, runtime_ms, aliases) for each edge out of a DumpAll node.
+
+    Two server formats: children keyed by call, each child holding one value
+    (exact cache); or a list of children each holding a tool_calls map, which
+    has several entries once graph contraction merged siblings. Each entry of
+    a merged node becomes its own edge to the shared subtree, so every
+    call sequence the cache answers for is checked."""
+    children = node["children"]
+    if isinstance(children, dict):
+        for label, child in children.items():
+            yield label, child, child["value"], child["runtime"], 1
+        return
+    for child in children:
+        calls = child["tool_calls"]
+        for label, entry in calls.items():
+            yield label, child, entry.get("value"), entry.get("runtime", 0), len(calls)
+
+
 def from_dumpall(dump: dict, adapter=None, root_image_id: str = "") -> Dict[str, GraphExport]:
     """Builds one GraphExport per task from a DumpAll result."""
     exports: Dict[str, GraphExport] = {}
@@ -67,7 +87,7 @@ def from_dumpall(dump: dict, adapter=None, root_image_id: str = "") -> Dict[str,
         nodes[root_id] = GNode(root_id, None)
 
         def visit(node: dict, node_id: str, path: List[str]) -> None:
-            for label, child in node["children"].items():
+            for label, child, value, runtime, aliases in child_edges(node):
                 child_path = path + [label]
                 child_id = path_id(child_path)
                 nodes[child_id] = GNode(
@@ -75,9 +95,10 @@ def from_dumpall(dump: dict, adapter=None, root_image_id: str = "") -> Dict[str,
                     key=label,
                     stateful=None if adapter is None else adapter.is_stateful(label),
                     tool_class="default" if adapter is None else adapter.tool_class(label),
-                    value=child["value"],
+                    value=value,
                     sandbox_id=child["sandbox_id"],
-                    runtime_ms=child["runtime"],
+                    runtime_ms=runtime,
+                    aliases=aliases,
                     hits=child["number_of_cache_hits"],
                     lpm_hits=child["number_of_lpm_hits"],
                     path=child_path,

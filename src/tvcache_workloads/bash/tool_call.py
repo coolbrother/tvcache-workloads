@@ -1,6 +1,9 @@
 """BashToolCall: one shell command, and the unit of the TVCache key."""
 
+from typing import List
+
 from tvclient import ToolCall
+from tvclient.embedding import get_embedder
 
 # tvclient sends each path entry as a u16-length string, so one serialized
 # call must fit in 65535 UTF-8 bytes.
@@ -38,6 +41,17 @@ class BashToolCall(ToolCall):
 
     def to_dict(self) -> dict:
         return {"tool": "bash", "command": self.command}
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "BashToolCall":
+        """Rebuilds a call from to_dict() (graph contraction replays paths
+        this way). The key holds only the command, so the call is stateful."""
+        return cls(data["command"])
+
+    def embed(self) -> List[float]:
+        """Embeds the command text alone: the JSON wrapper is the same for
+        every call and would pull all embeddings together."""
+        return get_embedder().encode(self.command)
 
     def will_mutate_state(self) -> bool:
         return self.mutates

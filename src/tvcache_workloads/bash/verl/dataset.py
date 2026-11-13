@@ -2,6 +2,9 @@
 
     python -m tvcache_workloads.bash.verl.dataset \\
         ../container-manager-public/tasks_easy_network_skip train.parquet
+    # several task directories, a chosen subset:
+    python -m tvcache_workloads.bash.verl.dataset tasks_easy tasks_medium train.parquet \\
+        --include fix-permissions sqlite-with-gcov
 
 One row per task: the system prompt plus the task's instruction (task.yaml),
 the task id in extra_info (and as the bash tool's create_kwargs), and no
@@ -11,7 +14,7 @@ ground truth: the reward comes from running the task's tests.
 import argparse
 import re
 from pathlib import Path
-from typing import List
+from typing import List, Optional
 
 import yaml
 
@@ -32,11 +35,15 @@ SYSTEM_PROMPT = (
 SNAPSHOT_DIR = re.compile(r"_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 
 
-def task_rows(tasks_dir: Path, exclude: frozenset = frozenset()) -> List[dict]:
+def task_rows(
+    tasks_dir: Path, exclude: frozenset = frozenset(), include: Optional[frozenset] = None
+) -> List[dict]:
     rows = []
     for task_yaml in sorted(Path(tasks_dir).glob("*/task.yaml")):
         task = task_yaml.parent.name
         if task in exclude or SNAPSHOT_DIR.search(task):
+            continue
+        if include is not None and task not in include:
             continue
         instruction = yaml.safe_load(task_yaml.read_text())["instruction"].strip()
         rows.append({
@@ -58,13 +65,26 @@ def task_rows(tasks_dir: Path, exclude: frozenset = frozenset()) -> List[dict]:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("tasks_dir", type=Path)
-    parser.add_argument("output", type=Path)
+    parser.add_argument("paths", type=Path, nargs="+", help="task directories..., then the output parquet")
     parser.add_argument("--exclude", nargs="*", default=[], help="task names to leave out")
+    parser.add_argument("--include", nargs="*", default=None, help="only these task names")
     args = parser.parse_args()
-    rows = task_rows(args.tasks_dir, frozenset(args.exclude))
+    if len(args.paths) < 2:
+        parser.error("give at least one task directory and the output path")
+    *task_dirs, output = args.paths
+    include = frozenset(args.include) if args.include else None
+    rows, seen = [], set()
+    for tasks_dir in task_dirs:
+        for row in task_rows(tasks_dir, frozenset(args.exclude), include):
+            task = row["extra_info"]["task_id"]
+            if task not in seen:  # the first directory listing a task wins
+                seen.add(task)
+                rows.append(row)
     if not rows:
-        raise SystemExit(f"no */task.yaml under {args.tasks_dir}")
+        raise SystemExit(f"no */task.yaml under {', '.join(map(str, task_dirs))}")
+    if include is not None and seen != include:
+        raise SystemExit(f"tasks not found: {sorted(include - seen)}")
+    args.output = output
     import pandas as pd  # in veRL's environment
 
     pd.DataFrame(rows).to_parquet(args.output)
