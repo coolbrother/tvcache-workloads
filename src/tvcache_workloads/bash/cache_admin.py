@@ -23,7 +23,12 @@ def snapshot_nodes(dump: dict, task_id: str) -> List[Tuple[List[str], str]]:
         path, node = stack.pop()
         if node.get("sandbox_id") is not None and path:
             found.append((path, node["sandbox_id"]))
-        for key, child in node.get("children", {}).items():
+        children = node.get("children") or {}
+        if isinstance(children, dict):  # exact-cache server: children keyed by call
+            items = children.items()
+        else:  # contraction server: a list, each child holding its calls (aliases)
+            items = ((next(iter(child["tool_calls"])), child) for child in children if child.get("tool_calls"))
+        for key, child in items:
             stack.append((path + [key], child))
     return found
 

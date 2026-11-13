@@ -31,6 +31,10 @@ class GNode:
     lpm_hits: int = 0
     path: List[str] = field(default_factory=list)  # the calls from the root to this node
     aliases: int = 1  # calls merged into this node by graph contraction (1 = not merged)
+    # The server node this export node stands for: the node_id of the first
+    # path that reached it. Paths through a merged node's aliases reach the
+    # same server nodes, so structural checks count each server node once.
+    server_node: str = ""
 
 
 @dataclass
@@ -84,7 +88,8 @@ def from_dumpall(dump: dict, adapter=None, root_image_id: str = "") -> Dict[str,
         nodes: Dict[str, GNode] = {}
         edges: Dict[str, Dict[str, str]] = {}
         root_id = "root"
-        nodes[root_id] = GNode(root_id, None)
+        nodes[root_id] = GNode(root_id, None, server_node=root_id)
+        first_seen: Dict[int, str] = {}  # id(server node dict) -> node_id of its first path
 
         def visit(node: dict, node_id: str, path: List[str]) -> None:
             for label, child, value, runtime, aliases in child_edges(node):
@@ -99,6 +104,7 @@ def from_dumpall(dump: dict, adapter=None, root_image_id: str = "") -> Dict[str,
                     sandbox_id=child["sandbox_id"],
                     runtime_ms=runtime,
                     aliases=aliases,
+                    server_node=first_seen.setdefault(id(child), child_id),
                     hits=child["number_of_cache_hits"],
                     lpm_hits=child["number_of_lpm_hits"],
                     path=child_path,

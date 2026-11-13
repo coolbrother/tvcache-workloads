@@ -15,7 +15,8 @@ def _f(code: str, detail: str, node_id: Optional[str] = None) -> Finding:
 
 
 def recount(g: GraphExport) -> Dict[str, int]:
-    non_root = [n for i, n in g.nodes.items() if i != g.root_id]
+    # One entry per server node (alias paths of a contracted node share them).
+    non_root = list({(n.server_node or i): n for i, n in g.nodes.items() if i != g.root_id}.values())
     return {
         "number_of_nodes": len(non_root),
         "number_of_sandboxes": sum(1 for n in non_root if n.sandbox_id),
@@ -79,7 +80,7 @@ def check_structure(
     # sandbox ownership
     owners: Dict[str, List[str]] = {}
     for n, node in nodes.items():
-        if node.sandbox_id:
+        if node.sandbox_id and (not node.server_node or node.server_node == n):
             owners.setdefault(node.sandbox_id, []).append(n)
     for sandbox_id, who in owners.items():
         if len(who) > 1:
