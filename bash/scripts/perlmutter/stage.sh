@@ -6,6 +6,7 @@
 # now, plus two TVCache variants straight from git (no uncommitted edits):
 #   variants/main   tvclient + tvcache-rust main
 #   variants/fixes  their correctness-fixes branches
+#   variants/eval   graph contraction (PR heads) + metrics hooks (eval branches)
 set -euo pipefail
 REMOTE="${REMOTE:?set REMOTE=<user>@perlmutter.nersc.gov}"
 SSH=(ssh -i "${SSH_KEY:-$HOME/.ssh/nersc}")
@@ -14,7 +15,7 @@ DEST="$("${SSH[@]}" "$REMOTE" 'echo $SCRATCH')/tvcache"
 STAGE="$(mktemp -d)"
 trap 'rm -rf "$STAGE"' EXIT
 
-for variant in main:main fixes:correctness-fixes; do
+for variant in main:main fixes:correctness-fixes eval:eval; do
   name="${variant%%:*}"; ref="${variant#*:}"
   for repo in tvclient tvcache-rust; do
     mkdir -p "$STAGE/variants/$name/$repo"

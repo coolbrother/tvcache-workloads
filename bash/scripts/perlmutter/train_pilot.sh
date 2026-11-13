@@ -31,19 +31,47 @@ N_GPUS="${N_GPUS:-1}"
 ROLLOUTS="${ROLLOUTS:-4}"              # GRPO group size (the paper: 8)
 BATCH="${BATCH:-4}"                    # tasks per step (the paper's 4)
 CHECK_NODES="${CHECK_NODES:-20}"       # tvverify nodes replayed per task
+CHECK_EARLIER="${CHECK_EARLIER:-1}"    # 0 = tvverify only the final dump
+# TVCache method: baseline (exact cache) or contraction (merges similar
+# siblings between a task's rollouts; needs the eval variant).
+export TVCACHE_METHOD="${METHOD:-baseline}"
+SIMILARITY="${SIMILARITY:-0.9}"
+export TVCACHE_EMBEDDER="${EMBEDDER:-sentence-transformers/all-MiniLM-L6-v2}"
+BUDGET="${BUDGET:-32}"                 # contraction's live-sandbox budget
+TOP_K="${TOP_K:-10}"                   # hot snapshots the fork bank pre-forks per batch
+export TVCACHE_CONTROL_PORT="${CONTROL_PORT:-7879}"
+# A subset of tasks from several directories (e.g. 1 easy + 1 medium) is
+# copied into $RUN/tasks, which becomes the manager's TASKS_ROOT.
+TASK_DIRS="${TASK_DIRS:-}"             # space-separated task directories
+INCLUDE_TASKS="${INCLUDE_TASKS:-}"     # space-separated task names
+SEED="${SEED:-42}"
 RUN="${RUN:-$TVROOT/runs/$(date +%Y%m%d-%H%M%S)-$MODE-$TVCACHE_VARIANT}"
 WORKLOADS="$TVROOT/tvcache-workloads"
 VERL_PKG="$WORKLOADS/src/tvcache_workloads/bash/verl"
 case "$ROLE" in all|server|client) ;; *) echo "ROLE must be all, server or client, not '$ROLE'" >&2; exit 2 ;; esac
 mkdir -p "$RUN/logs"
+if [[ -n "$INCLUDE_TASKS" ]]; then export TASKS_ROOT="$RUN/tasks"; fi
 export TVCACHE_NAMESPACE="$(basename "$RUN")"   # a fresh trie per run
 # Fixed snapshot threshold (seconds of un-snapshotted runtime), so misses go
 # through the restore path often. Empty = tvclient's adaptive policy, which
 # took 4 snapshots in 686 commands in the sampling test.
 export TVCACHE_SNAPSHOT_THRESHOLD="${SNAPSHOT_THRESHOLD-1.0}"
-# The trace needs tvclient's observer hooks, which only the fix branches have.
-if [[ "$TVCACHE_VARIANT" == fixes ]]; then export TVCACHE_TRACE_DIR="$RUN/trace"; else export TVCACHE_TRACE_DIR=""; fi
-echo "run: $RUN (role $ROLE on $(hostname), variant $TVCACHE_VARIANT, mode $MODE, snapshot threshold ${TVCACHE_SNAPSHOT_THRESHOLD:-adaptive})" | tee -a "$RUN/logs/run.txt"
+# The trace needs tvclient's observer hooks (fixes and eval variants).
+if [[ "$TVCACHE_VARIANT" != main ]]; then export TVCACHE_TRACE_DIR="$RUN/trace"; else export TVCACHE_TRACE_DIR=""; fi
+echo "run: $RUN (role $ROLE on $(hostname), variant $TVCACHE_VARIANT, method $TVCACHE_METHOD, mode $MODE, snapshot threshold ${TVCACHE_SNAPSHOT_THRESHOLD:-adaptive})" | tee -a "$RUN/logs/run.txt"
+
+make_task_subset() {  # copy INCLUDE_TASKS from TASK_DIRS into $RUN/tasks
+  [[ -z "$INCLUDE_TASKS" ]] && return 0
+  mkdir -p "$RUN/tasks"
+  local task dir found
+  for task in $INCLUDE_TASKS; do
+    found=""
+    for dir in $TASK_DIRS; do
+      if [[ -f "$dir/$task/task.yaml" ]]; then cp -r "$dir/$task" "$RUN/tasks/"; found=1; break; fi
+    done
+    [[ -n "$found" ]] || { echo "task $task not found in $TASK_DIRS" >&2; return 1; }
+  done
+}
 
 PIDS=()
 cleanup() {
@@ -70,8 +98,20 @@ CGROUP_MEM="/sys/fs/cgroup$(awk -F: '$1=="0"{print $3}' /proc/self/cgroup)/memor
    fi
    sleep 60
  done) > "$MEMLOG" 2>/dev/null & PIDS+=($!)
+# Per-container memory every 30 s, for live sandboxes over time: "# <time>"
+# then "ps <name> <compose project>" and "mem <name> <usage>" lines.
+if (( HAS_CONTAINERS )); then
+  (set +eu
+   while true; do
+     echo "# $(date +%FT%T)"
+     $CONTAINER_CLI ps --format '{{.Names}} {{index .Labels "com.docker.compose.project"}}' 2>/dev/null | sed 's/^/ps /'
+     $CONTAINER_CLI stats --no-stream --format '{{.Name}} {{.MemUsage}}' 2>/dev/null | sed 's/^/mem /'
+     sleep 30
+   done) > "$RUN/logs/containers.log" 2>&1 & PIDS+=($!)
+fi
 
 start_services() {
+  make_task_subset || return 1
   # 1. podman's Docker API socket, the cache server (default eviction:
   #    ttl_and_watermark, as in real training), the container manager. Both
   #    servers listen on 0.0.0.0, so a client on another node can reach them.
@@ -84,8 +124,11 @@ start_services() {
 
   # 2. the sidecar: periodic DUMP_ALL, and the one snapshot drainer
   "$VERL_PY" "$HERE/cache_sidecar.py" --dump-dir "$RUN/dumps" --port "$TVCACHE_PORT" \
-    --manager-url "$TVCACHE_MANAGER_URL" --interval "${DUMP_INTERVAL:-600}" > "$RUN/logs/sidecar.log" 2>&1 &
+    --manager-url "$TVCACHE_MANAGER_URL" --interval "${DUMP_INTERVAL:-600}" \
+    --control-port "$TVCACHE_CONTROL_PORT" --method "$TVCACHE_METHOD" --similarity "$SIMILARITY" \
+    --budget "$BUDGET" --top-k "$TOP_K" --roots-per-task "$ROLLOUTS" > "$RUN/logs/sidecar.log" 2>&1 &
   SIDECAR=$!
+  wait_for_port "$TVCACHE_CONTROL_PORT" 120 "control server" || return 1
 }
 
 connect_to_server() {
@@ -100,6 +143,7 @@ connect_to_server() {
   export TVCACHE_HOST="$host" TVCACHE_MANAGER_URL="http://$host:$FLASK_PORT"
   wait_for_port "$TVCACHE_PORT" 60 "tvcache" "$host"
   wait_for_port "$FLASK_PORT" 60 "container manager" "$host"
+  wait_for_port "$TVCACHE_CONTROL_PORT" 60 "control server" "$host"
   echo "client: cache $TVCACHE_HOST:$TVCACHE_PORT, manager $TVCACHE_MANAGER_URL" | tee -a "$RUN/logs/run.txt"
 }
 
@@ -113,12 +157,13 @@ run_verl() {
   # rootless podman range.
   EXCLUDE_TASKS="${EXCLUDE_TASKS:-fix-git accelerate-maximal-square}"
   # shellcheck disable=SC2086
-  "$VERL_PY" -m tvcache_workloads.bash.verl.dataset "$TASKS_ROOT" "$RUN/tasks.parquet" --exclude $EXCLUDE_TASKS
+  "$VERL_PY" -m tvcache_workloads.bash.verl.dataset "$TASKS_ROOT" "$RUN/tasks.parquet" --exclude $EXCLUDE_TASKS \
+    ${INCLUDE_TASKS:+--include $INCLUDE_TASKS}
   COMMON=(
     algorithm.adv_estimator=grpo
     data.train_files="$RUN/tasks.parquet" data.val_files="$RUN/tasks.parquet"
     data.train_batch_size="$BATCH" data.max_prompt_length=2048 data.max_response_length=2048
-    data.filter_overlong_prompts=True
+    data.filter_overlong_prompts=True data.seed="$SEED"
     actor_rollout_ref.model.path="$MODEL"
     # flash-attn is not installed (no wheel for torch 2.11 + CUDA 13), so use
     # PyTorch's SDPA. Remove-padding packs sequences and needs flash-attn's
@@ -139,7 +184,9 @@ run_verl() {
     reward.custom_reward_function.path="$VERL_PKG/reward.py" reward.custom_reward_function.name=compute_score
     trainer.nnodes=1 trainer.n_gpus_per_node="$N_GPUS" trainer.logger=[console]
     trainer.project_name=tvcache trainer.experiment_name="$(basename "$RUN")"
-    trainer.default_local_dir="$RUN/checkpoints" trainer.save_freq=10 trainer.max_actor_ckpt_to_keep=1 trainer.resume_mode=auto
+    trainer.default_local_dir="$RUN/checkpoints" trainer.save_freq="${SAVE_FREQ:-10}" trainer.max_actor_ckpt_to_keep=1 trainer.resume_mode=auto
+    # TVCache's step hooks (fork bank warm-up, contraction windows): trainer.py
+    trainer.v1.trainer_mode=tvcache_sync
   )
   if [[ "$MODE" == sample ]]; then
     EXTRA=(trainer.val_only=True trainer.val_before_train=True
@@ -154,7 +201,7 @@ run_verl() {
     if [[ -n "$TOTAL_STEPS" ]]; then EXTRA+=(trainer.total_training_steps="$TOTAL_STEPS"); fi
   fi
   set +e
-  "$VERL_PY" -m verl.trainer.main_ppo "${COMMON[@]}" "${EXTRA[@]}" 2>&1 | tee "$RUN/logs/verl.log"
+  "$VERL_PY" -m tvcache_workloads.bash.verl.train "${COMMON[@]}" "${EXTRA[@]}" 2>&1 | tee "$RUN/logs/verl.log"
   VERL_STATUS=${PIPESTATUS[0]}
   set -e
   echo "veRL exited $VERL_STATUS" | tee -a "$RUN/logs/run.txt"
@@ -178,7 +225,10 @@ check_and_release() {
     dump="${DUMPS[$i]}"
     name="$(basename "$dump" .json)"
     flags=(--max-replay-nodes "$FINAL_CHECK_NODES")
-    [[ "$dump" != "$FINAL" ]] && flags=(--max-replay-nodes "$CHECK_NODES" --no-snapshots)
+    if [[ "$dump" != "$FINAL" ]]; then
+      (( CHECK_EARLIER )) || break
+      flags=(--max-replay-nodes "$CHECK_NODES" --no-snapshots)
+    fi
     (cd "$WORKLOADS" && "$VERL_PY" -m tvverify check-graph --adapter tvcache_workloads.bash.verify:TerminalBenchAdapter \
        --dump "$dump" "${flags[@]}" --json "$RUN/check/$name.json") \
        > "$RUN/check/$name.log" 2>&1 || true
@@ -200,12 +250,14 @@ async def go():
 asyncio.run(go())
 PY
   echo "report: $RUN/report.md" | tee -a "$RUN/logs/run.txt"
+  "$VERL_PY" -m tvcache_workloads.bash.verl.stats "$RUN" > "$RUN/logs/stats.log" 2>&1 || true
   leftover=$($CONTAINER_CLI images --filter label=com.docker.compose.project=tvcache-snapshot -q | wc -l)
   echo "snapshot images left: $leftover" | tee -a "$RUN/logs/run.txt"
 }
 
 case "$ROLE" in
   all)
+    export TVCACHE_HOST=127.0.0.1
     start_services
     run_verl
     check_and_release
