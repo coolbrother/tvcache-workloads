@@ -23,7 +23,9 @@ export COMPOSE_CMD="${COMPOSE_CMD:-$HOME/bin/docker-compose}"
 # through the podman API instead.
 export DOCKER_BUILDKIT=0 COMPOSE_DOCKER_CLI_BUILD=0
 
-# Cache server and container manager (all on the job's node)
+# Cache server and container manager. With ROLE=all (train_pilot.sh) they are
+# on the job's node; with ROLE=client, train_pilot.sh points these at the
+# server node it reads from $RUN/server.ready.
 export TVCACHE_HOST="${TVCACHE_HOST:-127.0.0.1}"
 export TVCACHE_PORT="${TVCACHE_PORT:-7878}"              # TVCache main always uses 7878
 export FLASK_PORT="${FLASK_PORT:-9901}"
@@ -45,11 +47,11 @@ mkdir -p "$HF_HOME" "$VLLM_CACHE_ROOT" "$TRITON_CACHE_DIR" "$TORCHINDUCTOR_CACHE
 # The variant's tvclient wins over any installed one, in this shell and in Ray workers.
 export PYTHONPATH="$(variant_dir)/tvclient${PYTHONPATH:+:$PYTHONPATH}"
 
-wait_for_port() {  # wait_for_port PORT SECONDS NAME
+wait_for_port() {  # wait_for_port PORT SECONDS NAME [HOST]
   for _ in $(seq 1 "$2"); do
-    (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null && return 0
+    (exec 3<>"/dev/tcp/${4:-127.0.0.1}/$1") 2>/dev/null && return 0
     sleep 1
   done
-  echo "$3 did not open port $1 within $2 s" >&2
+  echo "$3 did not open ${4:-127.0.0.1}:$1 within $2 s" >&2
   return 1
 }
