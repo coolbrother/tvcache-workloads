@@ -39,6 +39,12 @@ for method in $METHODS; do
   # first, so the server never waits forever.
   [[ -e "$RUN/client.done" ]] || echo "$client_status" > "$RUN/client.done"
   echo "$(date +%FT%T) $method: client exited $client_status"
+  # After the last method's training the GPU node only idles while the server
+  # runs tvverify; give it back (probe_hetjob.sbatch showed the CPU component
+  # keeps running).
+  if [[ "${RELEASE_GPU:-1}" == 1 && "$method" == "${METHODS##* }" ]]; then
+    scancel "${SLURM_JOB_ID}+1" && echo "$(date +%FT%T) released the GPU component"
+  fi
   wait "$SERVER"
   echo "$(date +%FT%T) $method: server exited $?"
   (( client_status != 0 )) && status=$client_status
