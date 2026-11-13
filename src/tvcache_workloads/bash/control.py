@@ -71,7 +71,17 @@ class RemoteForkGenerator(AbstractForkGenerator):
 
 class ContractionSandbox(VerifiableSandbox):
     """What the contractor builds and compares: equal means the same files under
-    the equals roots, the same cwd and the same exported variables."""
+    the equals roots, the same cwd and the same exported variables.
+
+    Ignored: files that differ between two runs of the same command without
+    changing what a later command sees. Byte-compiled .pyc files carry build
+    timestamps, pip's HTTP cache has per-download entries, and each container
+    has its own hostname/hosts. (Two identical `pip install pandas==2.0.0`
+    runs differ in exactly these.)"""
+
+    ignore_paths: ClassVar[Tuple[str, ...]] = (
+        "*/__pycache__/*", "*.pyc", "/root/.cache/*", "/etc/hostname", "/etc/hosts", "/etc/resolv.conf",
+    )
 
     watch_roots: ClassVar[Tuple[str, ...]] = tuple(
         os.environ.get(EQUALS_ROOTS_ENV, " ".join(DEFAULT_EQUALS_ROOTS)).split()

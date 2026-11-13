@@ -49,18 +49,20 @@ class ProbeError(Exception):
     """The state probe's output could not be read."""
 
 
-def probe_command(roots: Sequence[str]) -> str:
+def probe_command(roots: Sequence[str], ignore: Sequence[str] = ()) -> str:
     """One line (the manager joins multi-line commands with &&) that prints
     `tvv-h <component> <hash>` lines and capped `tvv-m <component> ...`
-    manifest lines. It reads state only: absolute paths, no cd, no writes."""
+    manifest lines. It reads state only: absolute paths, no cd, no writes.
+    ignore: find -path patterns left out of the fs component."""
     quoted = " ".join(f"'{r}'" for r in roots)
+    skip_paths = "".join(f" -not -path '{pattern}'" for pattern in ignore)
     skip = " ".join(IGNORED_ENV)
     env_lines = (
         f'for v in $(compgen -e | sort); do [[ " {skip} " == *" $v "* ]] && continue; '
         'printf "%s=%s\\n" "$v" "${!v}"; done'
     )
-    tree = f"find {quoted} -xdev \\( -type d -o -type f -o -type l \\) -printf '%y %m %p -> %l\\n' 2>/dev/null | sort"
-    contents = f"find {quoted} -xdev -type f -print0 2>/dev/null | sort -z | xargs -0 -r sha256sum 2>/dev/null"
+    tree = f"find {quoted} -xdev \\( -type d -o -type f -o -type l \\){skip_paths} -printf '%y %m %p -> %l\\n' 2>/dev/null | sort"
+    contents = f"find {quoted} -xdev -type f{skip_paths} -print0 2>/dev/null | sort -z | xargs -0 -r sha256sum 2>/dev/null"
     return "; ".join([
         "printf 'tvv-h cwd %s\\n' \"$(pwd | sha256sum | cut -c1-16)\"",
         "printf 'tvv-m cwd %s\\n' \"$(pwd)\"",
@@ -106,9 +108,10 @@ class VerifiableSandbox(TerminalBenchSandbox):
     never calls state_digest(), so production runs are unaffected."""
 
     watch_roots: ClassVar[Tuple[str, ...]] = ("/app",)
+    ignore_paths: ClassVar[Tuple[str, ...]] = ()
 
     async def state_digest(self) -> Optional[dict]:
-        output = await self.execute(BashToolCall(probe_command(self.watch_roots)))
+        output = await self.execute(BashToolCall(probe_command(self.watch_roots, self.ignore_paths)))
         if output.startswith("Failed to execute"):
             raise ProbeError(output)
         hashes, manifests = parse_probe(output)
