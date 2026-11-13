@@ -892,6 +892,10 @@ name = "tvclient"
 version = "0.1.0"
 source = { editable = "../tvclient" }
 
+[package.metadata]
+requires-dist = [{ name = "sentence-transformers", marker = "extra == 'embedding'", specifier = ">=2.3" }]
+provides-extras = ["embedding"]
+
 [[package]]
 name = "tvverify"
 version = "0.1.0"
