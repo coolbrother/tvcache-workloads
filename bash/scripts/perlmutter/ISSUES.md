@@ -35,6 +35,7 @@ the fix.
 | 27 | tvverify on contraction dumps: false C4 `shared_sandbox` / `counter_mismatch` | Each merged alias became its own export node | Aliases are separate edges to one subtree; structural checks count server nodes once | `correctness/tvverify` |
 | 28 | Snapshot sizes read 0 | podman-hpc ignores `history --human=false` (prints `22kB`) | Manager parses human-readable sizes | manager `snapshot_store.py` |
 | 29 | `podman stats` gives one identical memory value for every container | Looks like a shared cgroup under podman-hpc | Per-container memory not usable; use the step cgroup (`memory-server.csv`). Open | `train_pilot.sh` |
+| 30 | Resuming from a checkpoint would skip one batch | To prewarm, the trainer pulls batch i+1 while batch i trains, and veRL's checkpoint saves `train_dataloader.state_dict()`, which then already counts batch i+1 | Checkpoints save the dataloader state from just before the peek. Checked on login node with the real veRL/torchdata (shuffle, 2 workers, save mid-epoch 2): the resumed batch order matches an uninterrupted run, and diverges without the fix | `src/tvcache_workloads/bash/verl/trainer.py` |
 
 ## Still worth knowing
 

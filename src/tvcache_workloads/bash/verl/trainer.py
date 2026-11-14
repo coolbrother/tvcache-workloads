@@ -9,9 +9,10 @@ For each step:
   rollouts finished -> end(i): records the end and starts contracting batch
                        i's tasks until they come back (on_sample_end)
 
-The first batch is warmed synchronously. Peeking ahead moves the dataloader's
-saved state one batch early, so resuming from a checkpoint skips one batch;
-the pilot runs are not resumed.
+The first batch is warmed synchronously. Peeking ahead moves the dataloader one
+batch past the step being trained, so checkpoints save the dataloader state from
+just before the peek; a resumed run then starts at the peeked batch instead of
+skipping it.
 """
 
 import uuid
@@ -33,6 +34,7 @@ def batch_tasks(batch_dict: dict) -> List[str]:
 class TvcacheSyncTrainer(PPOTrainerSync):
     _tv_next: Optional[dict] = None
     _tv_tasks: List[str] = []
+    _tv_state: Optional[dict] = None  # dataloader state before the peek
 
     def _tv_raw_batch(self) -> dict:
         try:
@@ -50,12 +52,25 @@ class TvcacheSyncTrainer(PPOTrainerSync):
         if self._tv_next is None:
             self._tv_next = self._tv_raw_batch()
             control.call("warm", tasks=batch_tasks(self._tv_next), wait=True)
+        self._tv_state = self.train_dataloader.state_dict()
         current, self._tv_next = self._tv_next, self._tv_raw_batch()
         self._tv_tasks = batch_tasks(current)
         control.call("begin", step=self.global_steps, epoch=self._tv_epoch(), tasks=self._tv_tasks)
         control.call("warm", tasks=batch_tasks(self._tv_next), keep=self._tv_tasks, wait=False)
         current["uid"] = np.array([str(uuid.uuid4()) for _ in range(len(current["raw_prompt"]))], dtype=object)
         return tu.get_tensordict(current)
+
+    def _save_checkpoint(self):
+        # veRL saves train_dataloader.state_dict(), which already counts the
+        # peeked batch; hand it the state from before the peek instead.
+        if self._tv_state is None:
+            return super()._save_checkpoint()
+        state = self._tv_state
+        self.train_dataloader.state_dict = lambda: state
+        try:
+            return super()._save_checkpoint()
+        finally:
+            del self.train_dataloader.state_dict
 
     def on_sample_end(self):
         control.call(
