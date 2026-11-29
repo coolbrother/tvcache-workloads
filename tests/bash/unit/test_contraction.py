@@ -473,7 +473,7 @@ def test_submit_hetjob_queues_tvverify_after_each_cached_run(tmp_path):
     # A longer limit for tvverify's job is written into a copy of its job file.
     _, jobs = submit("--cache", "tvcache", VERIFY_TIME="03:30:00")
     script = Path(jobs[1][3].split()[-1])
-    assert "-t 03:30:00" in script.read_text() and "-t 02:00:00" not in script.read_text()
+    assert "-t 03:30:00" in script.read_text() and "-t 05:00:00" not in script.read_text()
 
 
 def test_submit_hetjob_asks_for_a_whole_node_or_half_an_80gb_node(tmp_path):

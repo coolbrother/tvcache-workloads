@@ -8,7 +8,7 @@
 # The account and QOS are the #SBATCH -A/-q line below (the same as the CPU
 # node's in hetjob.sbatch).
 #SBATCH -J tv-verify
-#SBATCH -A m4999 -q regular -t 02:00:00
+#SBATCH -A m4999 -q regular -t 05:00:00
 #SBATCH -C cpu -N 1
 set -uo pipefail
 HERE="${HERE:?submit with submit_hetjob.sh, or set HERE to the scripts directory}"

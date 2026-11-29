@@ -163,7 +163,7 @@ It is written when training ends, and again by the tvverify job. To rebuild it:
   cumulative, so it holds what the earlier ones held. It loads only the
   snapshots of the nodes it replays (about 100 of a run's ~3,000; loading all
   of them took up to 2 h 17 min). Replaying with snapshots took 2 to 24 minutes
-  a task, about 3.5 h for 20 tasks, so give the job `VERIFY_TIME=05:00:00`.
+  a task, about 3.5 h for 20 tasks: the job has 5 h (`VERIFY_TIME` changes it).
 - **pkg** differences (installed software) list the packages that differ,
   with both versions. The fresh containers it replays in install packages
   from the internet when they start, so a snapshot from an earlier day can
