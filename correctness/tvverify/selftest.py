@@ -62,6 +62,8 @@ def main(argv: List[str]) -> int:
     graph.add_argument("--seed", type=int, default=0)
     graph.add_argument("--replays", type=int, default=2, help="fresh replays used to tell noise from bugs (1 disables)")
     graph.add_argument("--json", default=None, help="also write the results to this JSON file")
+    graph.add_argument("--list-snapshots", default=None, metavar="FILE",
+                       help="only write the snapshots the check would restore to FILE (JSON), so they can be loaded first")
     report = sub.add_parser("report", help="combine --json results into a markdown report")
     report.add_argument("results", nargs="+")
     args = parser.parse_args(argv)

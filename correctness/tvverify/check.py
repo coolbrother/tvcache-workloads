@@ -141,6 +141,18 @@ def select_nodes(graph: GraphExport, budget: Optional[int], seed: int) -> List[s
     return merged + top + rng.sample(rest, left - len(top))
 
 
+def snapshots_to_check(graph: GraphExport, nodes: List[str], adapter: WorkloadAdapter) -> List[str]:
+    """The snapshots replaying `nodes` restores: those of the stateful ones
+    (C2a and the snapshot side of C3; validators/offline.py). A run's other
+    snapshots are never touched, so a check need not load them."""
+    found = []
+    for node_id in nodes:
+        node = graph.nodes[node_id]
+        if node.sandbox_id and node.path and adapter.is_stateful(node.path[-1]):
+            found.append(node.sandbox_id)
+    return list(dict.fromkeys(found))
+
+
 async def _replay(
     adapter: WorkloadAdapter,
     task_id: str,
@@ -279,6 +291,16 @@ def main_graph(args) -> int:
     if missing:
         raise SystemExit(f"tasks not in the dump: {missing}")
     results: List[dict] = []
+
+    listing = getattr(args, "list_snapshots", None)
+    if listing:  # what the check below would restore, without replaying anything
+        needed: List[str] = []
+        for task_id in tasks:
+            graph = from_dumpall({task_id: dump[task_id]}, adapter)[task_id]
+            needed += snapshots_to_check(graph, select_nodes(graph, args.max_replay_nodes, args.seed), adapter)
+        Path(listing).write_text(json.dumps({"snapshots": list(dict.fromkeys(needed))}))
+        print(f"{len(needed)} snapshots to check, listed in {listing}")
+        return 0
 
     async def go() -> int:
         status = 0

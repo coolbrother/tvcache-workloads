@@ -214,6 +214,11 @@ _OTHER_MANIFEST = (
     "awk '$1!=\"f\" {line=substr($0, index($0,$3)); sub(/ -> $/, \"\", line); "
     "print \"tvv-m fs \" $1 $2 \" \" line}'"
 )
+# `tvv-m pkg <version, or - for a bare name> <package or file name>`, and one
+# `tvv-m pkg <count> <count>` line: a package added or removed past the
+# MANIFEST_LIMIT lines still shows as a different count.
+_PKG_MANIFEST = "awk 'NF {print \"tvv-m pkg \" (NF > 1 ? $2 : \"-\") \" \" $1}'"
+PKG_COUNT = "<count>"
 
 
 def probe_command(policy: WatchPolicy, manifest: bool = True) -> str:
@@ -237,6 +242,11 @@ def probe_command(policy: WatchPolicy, manifest: bool = True) -> str:
             f"{contents} | {_FILE_MANIFEST} | head -{MANIFEST_LIMIT}",
             f"{tree} | {_OTHER_MANIFEST} | head -{MANIFEST_LIMIT}",
         ]
+        if policy.packages:  # which package differs, not only that one does
+            parts += [
+                f"printf 'tvv-m pkg %s {PKG_COUNT}\\n' \"$({_packages()} | grep -c .)\"",
+                f"{_packages()} | {_PKG_MANIFEST} | head -{MANIFEST_LIMIT}",
+            ]
     return "; ".join(parts)
 
 

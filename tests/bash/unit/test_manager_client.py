@@ -59,6 +59,7 @@ def test_request_payloads_match_manager_schema():
         await client.delete_snapshot("snap_1")
         assert (await client.save_snapshots("/run/snapshots"))["images"] == 3
         assert await client.load_snapshots("/run/snapshots") == {"snapshots": 2, "missing": []}
+        await client.load_snapshots("/run/snapshots", ["snap_1"])
 
     run(scenario())
     assert seen == [
@@ -73,6 +74,7 @@ def test_request_payloads_match_manager_schema():
         ("/delete_snapshot", {"snapshot_id": "snap_1"}),
         ("/save_snapshots", {"dir": "/run/snapshots"}),
         ("/load_snapshots", {"dir": "/run/snapshots"}),
+        ("/load_snapshots", {"dir": "/run/snapshots", "snapshot_ids": ["snap_1"]}),
     ]
 
 
