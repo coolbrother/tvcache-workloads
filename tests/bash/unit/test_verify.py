@@ -137,3 +137,36 @@ def test_git_index_counts_by_what_it_stages_not_by_its_bytes(tmp_path):
     # an index git cannot read falls back to its bytes
     (b / ".git" / "index").write_bytes(b"not an index")
     assert _file_hashes(b)[f"{b}/.git/index"] == hashlib.sha256(b"not an index").hexdigest()
+
+
+def test_package_manifest_names_the_package_that_differs():
+    """A snapshot whose installed software differs from a replay's must say
+    which package: an empty {'pkg': []} cannot be told from a false alarm."""
+    import shutil
+    import subprocess
+
+    from tvverify.digest.schema import StateDigest, diff_digests
+
+    from tvcache_workloads.bash import state
+
+    if not shutil.which("bash"):
+        pytest.skip("no bash")
+    policy = state.WatchPolicy(roots=("/app",), packages=True)
+    assert "tvv-m pkg" in state.probe_command(policy)
+    assert "tvv-m pkg" not in state.probe_command(policy, manifest=False)  # equality checks stay as cheap
+
+    def digest(listing):
+        # the probe's package lines, over a fixed list instead of dpkg's
+        source = f"printf '{listing}'"
+        script = (f"printf 'tvv-h pkg %s\\n' \"$({source} | cksum | cut -c1-8)\"; "
+                  f"printf 'tvv-m pkg %s {state.PKG_COUNT}\\n' \"$({source} | grep -c .)\"; "
+                  f"{source} | {state._PKG_MANIFEST}")
+        out = subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=True).stdout
+        hashes, manifests = parse_probe(out, required=("pkg",))
+        return StateDigest.from_dict(state.digest_dict({**hashes, "cwd": "c", "env": "e", "fs": "f"}, manifests, policy))
+
+    before = digest("bash 5.2-1\\nlibcurl4 8.5.0-2ubuntu10.5\\n/usr/local/bin:\\ntvcheck\\n\\n")
+    after = digest("bash 5.2-1\\nlibcurl4 8.5.0-2ubuntu10.6\\n/usr/local/bin:\\ntvcheck\\n\\n")
+    assert before.components["pkg"].manifest[state.PKG_COUNT] == "4"
+    assert before.components["pkg"].manifest["tvcheck"] == "-"
+    assert diff_digests(before, after).differing == {"pkg": [("libcurl4", "8.5.0-2ubuntu10.5", "8.5.0-2ubuntu10.6")]}

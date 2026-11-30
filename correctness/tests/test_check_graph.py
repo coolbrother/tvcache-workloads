@@ -194,3 +194,27 @@ def test_merged_call_with_a_snapshot_is_checked_against_the_snapshot_only(tmp_pa
     append, write_a = ToyCall("append", "a", "x").serialize(), ToyCall("write", "a", "x").serialize()
     # The right merge: one digest for each of its two calls (C2a), none for the pair.
     assert digests.count([append]) == 1 and digests.count([write_a]) == 1
+
+
+def test_list_snapshots_names_only_those_the_check_restores_and_replays_nothing(server, tmp_path, monkeypatch):
+    """verify.sh loads only these: the snapshots of the stateful nodes the
+    budget picks, the same nodes the check itself then replays."""
+    from tvverify import check
+
+    with ToyFsSandbox.isolated():
+        dump = save_dump(server.port, tmp_path)
+    adapter = ToyFsAdapter()
+    graph = from_dumpall(dump, adapter)["cg"]
+    with_snapshot = {n for n, node in graph.nodes.items() if node.sandbox_id and adapter.is_stateful(node.path[-1])}
+    assert with_snapshot  # the fixture snapshots after every call
+
+    async def no_replay(*a, **kw):
+        raise AssertionError("listing must not replay")
+
+    monkeypatch.setattr(check, "_replay", no_replay)
+    listing = tmp_path / "needed.json"
+    assert main_graph(graph_args(tmp_path, max_replay_nodes=2, seed=1, list_snapshots=str(listing))) == 0
+    picked = select_nodes(graph, 2, seed=1)
+    expected = [graph.nodes[n].sandbox_id for n in picked if n in with_snapshot]
+    assert json.loads(listing.read_text()) == {"snapshots": list(dict.fromkeys(expected))}
+    assert not (tmp_path / "result.json").exists()

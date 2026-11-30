@@ -8,7 +8,7 @@
 #
 #   bash verify.sh $RUN                            # the final dump, with the run's saved snapshots
 #   bash verify.sh $RUN $RUN/dumps/epoch_002.json  # another dump: outputs only, its snapshots may be gone
-#   NO_SNAPSHOTS=1 bash verify.sh $RUN             # outputs only: skips loading the snapshot archive
+#   NO_SNAPSHOTS=1 bash verify.sh $RUN             # outputs only: skips loading the snapshots
 #
 # The run's settings come from $RUN/config.env (cache build, task directory,
 # CHECK_NODES; a CHECK_NODES in the environment wins). Dumps are cumulative,
@@ -44,18 +44,20 @@ name="$(basename "$DUMP" .json)"
 
 PIDS=()
 LOADED=0
+NEEDED="$RUN/check/$name.snapshots.json"   # the snapshots this check restores (step 2)
 cleanup() {
   # Snapshots loaded here go again (on a login node the image store outlives
   # this script); $RUN/snapshots keeps them for another check.
   if [[ "$LOADED" == 1 ]]; then
-    "$VERL_PY" - "$RUN/snapshots/snapshots.json" > /dev/null 2>&1 <<'PY' || true
+    "$VERL_PY" - "$NEEDED" > /dev/null 2>&1 <<'PY' || true
 import asyncio, json, os, sys
 from tvcache_workloads.bash.manager_client import ManagerClient
+from tvcache_workloads.bash.sandbox import COLD_PREFIX
 async def go():
     client = ManagerClient(os.environ["TVCACHE_MANAGER_URL"])
-    for record in json.load(open(sys.argv[1]))["snapshots"]:
+    for handle in json.load(open(sys.argv[1]))["snapshots"]:
         try:
-            await client.delete_snapshot(record["snapshot_id"])
+            await client.delete_snapshot(handle.removeprefix(COLD_PREFIX))
         except Exception:
             pass  # not loaded, or already deleted
 asyncio.run(go())
@@ -75,7 +77,10 @@ MANAGER_REPO="$TVROOT/container-manager-public" bash "$HERE/../start_manager.sh"
 wait_for_port "$FLASK_PORT" 600 "container manager" || exit 1
 
 # 2. the run's snapshots: the training job saved their images and records to
-#    $RUN/snapshots, because its own image store went with its node
+#    $RUN/snapshots, because its own image store went with its node. Only the
+#    ones this check restores are loaded (those of the CHECK_NODES nodes per
+#    task it replays): loading all of a run's took up to 2 h 17 min.
+check_graph=(--adapter tvcache_workloads.bash.verify:TerminalBenchAdapter --dump "$DUMP" --max-replay-nodes "$CHECK_NODES")
 flags=(--no-snapshots)
 if [[ "$DUMP" != "$FINAL" ]]; then
   how="outputs only (not the final dump, so its snapshots may be gone)"
@@ -83,14 +88,24 @@ elif [[ "${NO_SNAPSHOTS:-0}" == 1 ]]; then
   how="outputs only (NO_SNAPSHOTS=1)"
 elif [[ ! -f "$RUN/snapshots/snapshots.json" ]]; then
   how="outputs only (the run saved no snapshots)"
-elif loaded="$("$VERL_PY" - "$RUN/snapshots" 2>&1 <<'PY'
-import asyncio, os, sys, time
+elif ! (cd "$HERE/../../.." && "$VERL_PY" -m tvverify check-graph "${check_graph[@]}" --list-snapshots "$NEEDED") \
+     > "$RUN/logs/verify-list.log" 2>&1; then
+  how="outputs only (could not list the snapshots to check: $(tail -n 1 "$RUN/logs/verify-list.log"))"
+elif loaded="$("$VERL_PY" - "$RUN/snapshots" "$NEEDED" 2>&1 <<'PY'
+import asyncio, json, os, sys, time
 from tvcache_workloads.bash.manager_client import ManagerClient
+from tvcache_workloads.bash.sandbox import COLD_PREFIX
 async def go():
+    saved = len(json.load(open(os.path.join(sys.argv[1], "snapshots.json")))["snapshots"])
+    ids = [h.removeprefix(COLD_PREFIX) for h in json.load(open(sys.argv[2]))["snapshots"]]
+    if not ids:
+        print(f"none of the {saved} saved snapshots is on a node this check replays")
+        return
     started = time.time()
-    result = await ManagerClient(os.environ["TVCACHE_MANAGER_URL"]).load_snapshots(sys.argv[1])
-    print(f"{result['snapshots']} snapshots loaded in {time.time() - started:.0f} s"
-          + (f", {len(result['missing'])} could not be" if result["missing"] else ""))
+    result = await ManagerClient(os.environ["TVCACHE_MANAGER_URL"]).load_snapshots(sys.argv[1], ids)
+    lost = len(result.get("missing", [])) + len(result.get("unknown", []))
+    print(f"{result['snapshots']} of the {saved} saved snapshots loaded, the ones this check restores, "
+          f"in {time.time() - started:.0f} s" + (f"; {lost} could not be" if lost else ""))
     sys.exit(0 if result["snapshots"] else 1)
 asyncio.run(go())
 PY
@@ -105,9 +120,8 @@ fi
 if [[ -f "$RUN/state.json" ]]; then export TVCACHE_STATE_FILE="$RUN/state.json"; fi   # contraction: what the state comparison skips per task
 say "tvverify: checking $name, $CHECK_NODES nodes per task, $how"
 started=$SECONDS
-(cd "$HERE/../../.." && "$VERL_PY" -u -m tvverify check-graph \
-   --adapter tvcache_workloads.bash.verify:TerminalBenchAdapter \
-   --dump "$DUMP" --max-replay-nodes "$CHECK_NODES" ${flags[@]+"${flags[@]}"} --json "$RUN/check/$name.json") \
+(cd "$HERE/../../.." && "$VERL_PY" -u -m tvverify check-graph "${check_graph[@]}" \
+   ${flags[@]+"${flags[@]}"} --json "$RUN/check/$name.json") \
    > "$RUN/check/$name.log" 2>&1
 status=$?
 say "tvverify: exited $status after $(( (SECONDS - started) / 60 )) min"

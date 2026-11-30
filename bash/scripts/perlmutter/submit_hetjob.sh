@@ -13,7 +13,7 @@
 #
 # Job flags (this script):
 #   --time hh:mm:ss     time limit for both nodes (default 05:00:00, in hetjob.sbatch).
-#                       tvverify's job has 02:00:00; VERIFY_TIME=hh:mm:ss changes it
+#                       tvverify's job has 05:00:00; VERIFY_TIME=hh:mm:ss changes it
 #   --cache all         none, tvcache and contraction back to back in one job,
 #                       each in its own <run>-<mode> with an empty cache, plus
 #                       <run>-compare.md (one mode: --cache none|tvcache|contraction)
@@ -80,7 +80,7 @@ fi
 VERIFY_SCRIPT="$HERE/verify.sbatch"
 if [[ -n "$VERIFY_TIME" ]]; then
   VERIFY_SCRIPT="$SLURM_LOGS/verify-${VERIFY_TIME//:/}.sbatch"
-  sed "s/-t 02:00:00/-t $VERIFY_TIME/" "$HERE/verify.sbatch" > "$VERIFY_SCRIPT"
+  sed "s/-t 05:00:00/-t $VERIFY_TIME/" "$HERE/verify.sbatch" > "$VERIFY_SCRIPT"
 fi
 
 submit() {  # submit <run dir> <total steps or ""> <previous part's run dir or ""> <dependency or "">

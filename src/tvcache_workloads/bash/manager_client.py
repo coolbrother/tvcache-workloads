@@ -19,7 +19,7 @@ Cold snapshots (main of our container-manager-public fork):
     POST /restore          {"snapshot_id"}  -> 200 {"id"} (a new running terminal)
     POST /delete_snapshot  {"snapshot_id"}  -> 200 {"status": "deleted"}; 404 unknown
     POST /save_snapshots   {"dir"}          -> 200 {"snapshots","images","bytes","unknown"}
-    POST /load_snapshots   {"dir"}          -> 200 {"snapshots","missing"}; 404 nothing saved there
+    POST /load_snapshots   {"dir", "snapshot_ids"?} -> 200 {"snapshots","missing","unknown"}; 404 nothing saved there
 
 Not wrapped: /fork_async + /done_forking (unused by the sandbox), /solve
 (oracle solution; not part of a rollout), /hash (returns the constant "1111").
@@ -30,7 +30,7 @@ manager's fork loop waits forever if the commit or child start fails.
 
 import json
 from dataclasses import dataclass
-from typing import Any, Optional
+from typing import Any, List, Optional
 
 import httpx
 
@@ -130,9 +130,13 @@ class ManagerClient:
         self._field(body, "/save_snapshots", "snapshots", int)
         return body
 
-    async def load_snapshots(self, directory: str) -> dict:
-        """Loads what save_snapshots wrote, so restore works for them here."""
-        body = await self._post("/load_snapshots", {"dir": str(directory)}, self.timeouts.archive)
+    async def load_snapshots(self, directory: str, snapshot_ids: Optional[List[str]] = None) -> dict:
+        """Loads what save_snapshots wrote, so restore works for them here:
+        all of it, or only the listed snapshots (and only their images)."""
+        request: dict = {"dir": str(directory)}
+        if snapshot_ids is not None:
+            request["snapshot_ids"] = list(snapshot_ids)
+        body = await self._post("/load_snapshots", request, self.timeouts.archive)
         self._field(body, "/load_snapshots", "snapshots", int)
         return body
 
