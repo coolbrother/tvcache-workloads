@@ -65,6 +65,7 @@ CHECK_NODES="${CHECK_NODES:-8}"        # tvverify nodes replayed per task (verif
 THRESHOLD="${THRESHOLD:-0.9}"          # contraction: similarity threshold
 EMBEDDER="${EMBEDDER:-minilm}"         # contraction: minilm | embeddinggemma2 | a sentence-transformers model name
 BUDGET="${BUDGET:-32}"                 # contraction: live sandboxes all jobs share
+RECORD="${RECORD:-0}"                  # 1 = a recording for replay.py: CACHE=tvcache, trace with a state digest after every command
 FORK_BANK="${FORK_BANK:-1}"            # TVCache's prewarming: warm roots for the next batch, pre-forked hot snapshots
 TOP_K="${TOP_K:-10}"                   # fork bank: hot snapshots pre-forked per batch
 TASKS="${TASKS:-}"                     # task names; empty = every task in $TASKS_ROOT
@@ -81,6 +82,13 @@ export TVCACHE_COMMAND_TIMEOUT="$COMMAND_TIMEOUT"
 # through the restore path often. Empty = tvclient's adaptive policy, which
 # took 4 snapshots in 686 commands in the sampling test.
 export TVCACHE_SNAPSHOT_THRESHOLD="${SNAPSHOT_THRESHOLD-1.0}"
+if [[ "$RECORD" == 1 ]]; then
+  # A replay decides contraction's merges from these digests, so they need the
+  # trace and the state comparison a contraction run uses (below).
+  [[ "$CACHE" == tvcache ]] || { echo "RECORD=1 records a CACHE=tvcache run, not CACHE=$CACHE" >&2; exit 2; }
+  VERIFY=1
+  export TVCACHE_TRACE_DIGESTS=1
+fi
 # The trace needs tvclient's observer hooks (the fixes and combined builds).
 if [[ "$VERIFY" == 1 && "$TVCACHE_USE_CACHE" == 1 && -f "$(variant_dir)/tvclient/tvclient/observer.py" ]]; then
   export TVCACHE_TRACE_DIR="$RUN/trace"
@@ -115,11 +123,13 @@ else
   export TVCACHE_CONTROL_PORT=""
 fi
 # Read by rollouts (they embed and gate on the client) and by the coordinator.
-if [[ "$CACHE" == contraction ]]; then
+if [[ "$CACHE" == contraction || "$RECORD" == 1 ]]; then
   # What "the same state" covers: more than /app, plus the installed software
   # (state.py). In config.env too: verify.sh compares snapshots the same way.
   export TVCACHE_STATE_ROOTS="${TVCACHE_STATE_ROOTS:-/app /root /etc /tmp}"
   export TVCACHE_STATE_PACKAGES="${TVCACHE_STATE_PACKAGES:-1}"
+fi
+if [[ "$CACHE" == contraction ]]; then
   export TVCACHE_EMBEDDER="$EMBEDDER"
   export TVCACHE_CONTRACTION_PORT="${TVCACHE_CONTRACTION_PORT:-$TVCACHE_CONTRACTION_PORT_DEFAULT}"
   export TVCACHE_EMBED_PORT="${TVCACHE_EMBED_PORT:-$TVCACHE_EMBED_PORT_DEFAULT}"
@@ -163,7 +173,7 @@ fi
   echo "tasks ($(echo $TASK_NAMES | wc -w | tr -d ' ')): $TASK_NAMES"
 } | tee -a "$RUN/logs/run.txt"
 if [[ "$ROLE" != client ]]; then
-  for name in PRESET MODE CACHE TVCACHE_VARIANT THRESHOLD EMBEDDER BUDGET FORK_BANK TOP_K EPOCHS ROLLOUTS BATCH MAX_TOKENS \
+  for name in PRESET MODE CACHE RECORD TVCACHE_VARIANT THRESHOLD EMBEDDER BUDGET FORK_BANK TOP_K EPOCHS ROLLOUTS BATCH MAX_TOKENS \
               MAX_TURNS COMMAND_TIMEOUT VERIFY CHECK_NODES N_GPUS MODEL THINKING TEMPERATURE SEED TASKS_ROOT TASK_NAMES TVCACHE_SNAPSHOT_THRESHOLD \
               TVCACHE_STATE_ROOTS TVCACHE_STATE_PACKAGES; do
     printf '%s=%q\n' "$name" "${!name-}"
@@ -249,8 +259,9 @@ start_services() {
 
   # 3. contraction: calibrate the state comparison per task, then start the
   #    coordinator that contracts a task whenever none of its rollouts is running
+  #    (a recording calibrates too: its digests must ignore the same paths)
   COORDINATOR=""
-  if [[ "$CACHE" == contraction ]]; then
+  if [[ "$CACHE" == contraction || "$RECORD" == 1 ]]; then
     # The check below records, per task, the paths that differ between
     # identical sandboxes anyway, and the tasks that cannot be compared.
     # shellcheck disable=SC2086
@@ -258,6 +269,8 @@ start_services() {
       --manager-url "$TVCACHE_MANAGER_URL" 2>&1 | tee "$RUN/logs/state_check.log" | tee -a "$RUN/logs/run.txt" || {
         echo "state check: no task can be compared, so there is nothing to contract; stopping" | tee -a "$RUN/logs/run.txt"; return 1; }
     export TVCACHE_STATE_FILE="$RUN/state.json"
+  fi
+  if [[ "$CACHE" == contraction ]]; then
     mkdir -p "$RUN/contraction"
     # 0.0.0.0: rollouts on a client node hold and release tasks here too
     "$VERL_PY" -m tvcache_workloads.bash.contraction serve --threshold "$THRESHOLD" --max-sandboxes "$BUDGET" \
@@ -282,6 +295,8 @@ connect_to_server() {
   wait_for_port "$FLASK_PORT" 60 "container manager" "$host"
   if [[ -n "$TVCACHE_CONTROL_PORT" ]]; then wait_for_port "$TVCACHE_CONTROL_PORT" 60 "fork bank control port" "$host"; fi
   if [[ -n "$TVCACHE_CONTRACTION_PORT" ]]; then wait_for_port "$TVCACHE_CONTRACTION_PORT" 60 "contraction coordinator" "$host"; fi
+  # A recording's rollouts take the digests, with the server's calibration.
+  if [[ "$RECORD" == 1 ]]; then export TVCACHE_STATE_FILE="$RUN/state.json"; fi
   echo "client: cache $TVCACHE_HOST:$TVCACHE_PORT, manager $TVCACHE_MANAGER_URL" | tee -a "$RUN/logs/run.txt"
 }
 
