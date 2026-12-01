@@ -157,8 +157,11 @@ It is written when training ends, and again by the tvverify job. To rebuild it:
 - It runs as its own job after training (`verify.sbatch`, which calls
   `verify.sh`), so the training job and its GPU node end with training. The
   training job saves the run's snapshots to `<run>/snapshots` first, because
-  their images live in its node's `/tmp`; the tvverify job loads them from
-  there.
+  their images live in its node's `/tmp`, and writes `<run>/graph.json`
+  (`tvverify save-graph`), which names the final dump, those snapshots and
+  the sandbox and tool-call classes. The tvverify job runs
+  `tvverify check-graph --bundle <run>/graph.json`, which loads the snapshots,
+  checks them and unloads them.
 - It checks the final dump only (`CHECK_NODES` nodes per task, about
   3 minutes a task). Dumps are cumulative, so it holds what the earlier ones
   held.
@@ -184,6 +187,7 @@ It is written when training ends, and again by the tvverify job. To rebuild it:
 | `logs/memory.csv` | once a minute: the job's memory, image store size, containers, live sandboxes (and how many are contraction's), and the memory of the sandboxes' processes |
 | `contraction/events.jsonl` | every contraction pause, merge and round |
 | `dumps/`, `check/` | cache dumps; tvverify's results |
+| `graph.json` | what tvverify checks (`tvverify-graph/v1`): the final dump, `snapshots/`, the sandbox and tool-call classes |
 | `snapshots/` | the run's snapshots, saved for tvverify: `images.tar`, `snapshots.json`, `task_dirs/` |
 | `verify.out`, `logs/verify-*.log` | the tvverify job's output |
 

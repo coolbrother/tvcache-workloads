@@ -40,12 +40,18 @@ class OfflineValidator:
         *,
         check_purity: bool = False,
         check_snapshots: bool = True,
+        snapshot_available: Optional[Callable[[str], bool]] = None,
     ):
         self.adapter = adapter
         self.engine = engine
         self.check_purity = check_purity
         # False when the snapshots are gone (e.g. a dump saved after the run)
         self.check_snapshots = check_snapshots
+        # Which snapshot handles can be restored now (e.g. those loaded from a
+        # saved directory); the others skip C2a. Unlike `snapshot_exists`, a
+        # handle missing here is not a structural finding: the training run
+        # had it, it just did not survive saving and loading.
+        self.snapshot_available = snapshot_available
         # Nodes whose state was compared with a replay (C2a or C2m), whatever
         # the outcome: check.py counts the ones that matched.
         self.state_checked: set = set()
@@ -78,7 +84,11 @@ class OfflineValidator:
             if before and after and not diff_digests(before, after).equal_strict:
                 out.append(Finding("A2", "stateless_call_mutated_state", f"{key[:40]} changed the state", node_id, tuple(path)))
 
-        has_snapshot = bool(self.check_snapshots and stateful and node.sandbox_id and (snapshot_exists is None or snapshot_exists(node.sandbox_id)))
+        has_snapshot = bool(
+            self.check_snapshots and stateful and node.sandbox_id
+            and (snapshot_exists is None or snapshot_exists(node.sandbox_id))
+            and (self.snapshot_available is None or self.snapshot_available(node.sandbox_id))
+        )
         # C2m: the merge itself. Skipped when the node has a snapshot to compare
         # with: C2a below then checks this call's replay against the node's state.
         if node.alias_of and stateful and not has_snapshot:

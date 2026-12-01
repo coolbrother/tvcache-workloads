@@ -54,13 +54,20 @@ def _sandbox_class() -> type:
     return VerifiableSandbox.with_config(SandboxConfig(manager_url=url)) if url else VerifiableSandbox
 
 
+# The sandbox implementation to name in a saved graph (tvverify save-graph
+# --sandbox tvcache_workloads.bash.verify:ManagerSandbox): bound to the manager
+# of whichever job imports it, through TVCACHE_MANAGER_URL. It also loads and
+# unloads saved snapshots (TerminalBenchSandbox.load_snapshots).
+ManagerSandbox = _sandbox_class()
+
+
 class BashAdapter(WorkloadAdapter):
     """What every Bash workload shares: calls rebuilt from cache keys, and
     output comparison. A key holds only the command, so a rebuilt call always
     counts as state-changing (BashToolCall's default)."""
 
     name = "bash"
-    sandbox_class = _sandbox_class()
+    sandbox_class = ManagerSandbox
     tool_call_class = BashToolCall
 
     def tool_call_from_key(self, key: str) -> ToolCall:

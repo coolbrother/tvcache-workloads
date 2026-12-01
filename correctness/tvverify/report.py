@@ -47,6 +47,14 @@ def render(paths: List[str]) -> str:
         f"| cache vs no-cache mismatches | {totals['cache_mismatches']} |",
         f"| snapshots that could not be deleted | {totals['snapshot_delete_failures']} |",
     ]
+    for p, run in runs:
+        inputs = run.get("inputs") or {}
+        if inputs.get("snapshot_fallback_reason"):
+            lines += ["", f"{Path(p).name}: snapshots not checked ({inputs['snapshot_fallback_reason']})."]
+        elif inputs.get("snapshots_loaded") is not None:
+            missing = len(inputs.get("snapshots_missing") or [])
+            lines += ["", f"{Path(p).name}: {inputs['snapshots_loaded']} saved snapshots loaded from "
+                          f"`{inputs.get('snapshots')}`" + (f", {missing} could not be." if missing else ".")]
     if by_criterion:
         lines += ["", "## Bugs by criterion", "", "| criterion/code | count |", "|---|---|"]
         lines += [f"| {k} | {v} |" for k, v in by_criterion.most_common()]

@@ -12,7 +12,11 @@
 #
 # The run's settings come from $RUN/config.env (cache build, task directory,
 # CHECK_NODES; a CHECK_NODES in the environment wins). Dumps are cumulative,
-# so the final one covers the earlier ones.
+# so the final one covers the earlier ones. What to check comes from
+# $RUN/graph.json (written by the training job with tvverify save-graph: the
+# final dump, its snapshots, the sandbox and tool-call classes); tvverify loads
+# the snapshots into this node's manager, checks them and unloads them. A run
+# from before graph.json is checked the same way from $RUN/snapshots.
 #
 # Writes $RUN/check/<dump>.json and .log and $RUN/check/report.md, rewrites
 # $RUN/report.md with the findings, and logs to $RUN/logs/verify-*.log.
@@ -43,24 +47,8 @@ DUMP="${2:-$FINAL}"
 name="$(basename "$DUMP" .json)"
 
 PIDS=()
-LOADED=0
 cleanup() {
-  # Snapshots loaded here go again (on a login node the image store outlives
-  # this script); $RUN/snapshots keeps them for another check.
-  if [[ "$LOADED" == 1 ]]; then
-    "$VERL_PY" - "$RUN/snapshots/snapshots.json" > /dev/null 2>&1 <<'PY' || true
-import asyncio, json, os, sys
-from tvcache_workloads.bash.manager_client import ManagerClient
-async def go():
-    client = ManagerClient(os.environ["TVCACHE_MANAGER_URL"])
-    for record in json.load(open(sys.argv[1]))["snapshots"]:
-        try:
-            await client.delete_snapshot(record["snapshot_id"])
-        except Exception:
-            pass  # not loaded, or already deleted
-asyncio.run(go())
-PY
-  fi
+  # tvverify unloads the snapshots it loaded; $RUN/snapshots keeps them.
   pkill -u "$USER" -f rlhf_server/server.py 2>/dev/null || true
   for pid in ${PIDS[@]+"${PIDS[@]}"}; do kill "$pid" 2>/dev/null || true; done
   wait 2>/dev/null || true
@@ -74,43 +62,34 @@ MANAGER_REPO="$TVROOT/container-manager-public" bash "$HERE/../start_manager.sh"
   > "$RUN/logs/verify-manager.log" 2>&1 & PIDS+=($!)
 wait_for_port "$FLASK_PORT" 600 "container manager" || exit 1
 
-# 2. the run's snapshots: the training job saved their images and records to
-#    $RUN/snapshots, because its own image store went with its node
-flags=(--no-snapshots)
+# 2. what to check. The snapshots belong to the final dump only: an earlier
+#    dump refers to snapshots evicted since.
+IMPL=(--sandbox tvcache_workloads.bash.verify:ManagerSandbox
+      --tool-call tvcache_workloads.bash.tool_call:BashToolCall
+      --adapter tvcache_workloads.bash.verify:TerminalBenchAdapter)
 if [[ "$DUMP" != "$FINAL" ]]; then
+  inputs=(--dump "$DUMP" "${IMPL[@]}" --no-snapshots)
   how="outputs only (not the final dump, so its snapshots may be gone)"
-elif [[ "${NO_SNAPSHOTS:-0}" == 1 ]]; then
-  how="outputs only (NO_SNAPSHOTS=1)"
-elif [[ ! -f "$RUN/snapshots/snapshots.json" ]]; then
-  how="outputs only (the run saved no snapshots)"
-elif loaded="$("$VERL_PY" - "$RUN/snapshots" 2>&1 <<'PY'
-import asyncio, os, sys, time
-from tvcache_workloads.bash.manager_client import ManagerClient
-async def go():
-    started = time.time()
-    result = await ManagerClient(os.environ["TVCACHE_MANAGER_URL"]).load_snapshots(sys.argv[1])
-    print(f"{result['snapshots']} snapshots loaded in {time.time() - started:.0f} s"
-          + (f", {len(result['missing'])} could not be" if result["missing"] else ""))
-    sys.exit(0 if result["snapshots"] else 1)
-asyncio.run(go())
-PY
-)"; then
-  flags=(); LOADED=1
-  how="outputs and snapshots ($loaded)"
-else
-  how="outputs only (the snapshots did not load: $(tail -n 1 <<<"$loaded"))"
+elif [[ -f "$RUN/graph.json" ]]; then
+  inputs=(--bundle "$RUN/graph.json")
+  how="the saved graph $RUN/graph.json"
+else  # a run from before graph.json
+  inputs=(--dump "$DUMP" "${IMPL[@]}" --snapshots "$RUN/snapshots")
+  how="$(basename "$DUMP") with $RUN/snapshots"
 fi
+if [[ "${NO_SNAPSHOTS:-0}" == 1 ]]; then inputs+=(--no-snapshots); how="$how, outputs only (NO_SNAPSHOTS=1)"; fi
 
-# 3. tvverify. It starts its own cache server from the dump.
+# 3. tvverify. It starts its own cache server from the dump, and loads (and
+#    afterwards unloads) the saved snapshots through the manager.
 if [[ -f "$RUN/state.json" ]]; then export TVCACHE_STATE_FILE="$RUN/state.json"; fi   # contraction: what the state comparison skips per task
 say "tvverify: checking $name, $CHECK_NODES nodes per task, $how"
 started=$SECONDS
-(cd "$HERE/../../.." && "$VERL_PY" -u -m tvverify check-graph \
-   --adapter tvcache_workloads.bash.verify:TerminalBenchAdapter \
-   --dump "$DUMP" --max-replay-nodes "$CHECK_NODES" ${flags[@]+"${flags[@]}"} --json "$RUN/check/$name.json") \
+(cd "$HERE/../../.." && "$VERL_PY" -u -m tvverify check-graph "${inputs[@]}" \
+   --max-replay-nodes "$CHECK_NODES" --json "$RUN/check/$name.json") \
    > "$RUN/check/$name.log" 2>&1
 status=$?
 say "tvverify: exited $status after $(( (SECONDS - started) / 60 )) min"
+grep -E '^snapshots: ' "$RUN/check/$name.log" | while read -r line; do say "tvverify: $line"; done
 
 # 4. the reports: tvverify's own, and the run's one report with it included
 "$VERL_PY" -m tvverify report "$RUN"/check/*.json > "$RUN/check/report.md" 2>/dev/null || true

@@ -424,20 +424,15 @@ finish() {
   #    needs this run's snapshots, and their images live in this node's /tmp:
   #    the manager writes them to $RUN/snapshots first.
   if [[ "$VERIFY" == 1 ]]; then
-    "$VERL_PY" - "$RUN/snapshots" <<'PY' 2>&1 | tee -a "$RUN/logs/run.txt" || true
-import asyncio, os, sys, time
-from tvcache_workloads.bash.manager_client import ManagerClient
-async def go():
-    started = time.time()
-    try:
-        saved = await ManagerClient(os.environ["TVCACHE_MANAGER_URL"]).save_snapshots(sys.argv[1])
-    except Exception as error:
-        print(f"snapshots not saved, so tvverify will check outputs only: {error}")
-        return
-    print(f"snapshots saved for tvverify: {saved['snapshots']} snapshots, {saved['images']} images, "
-          f"{saved['bytes'] / 2**30:.1f} GB in {time.time() - started:.0f} s")
-asyncio.run(go())
-PY
+    # graph.json names what tvverify needs (tvverify-graph/v1: the final dump,
+    # these snapshots, the sandbox and tool-call classes); verify.sh checks it
+    # with check-graph --bundle. If the snapshots cannot be saved, the manifest
+    # says so and tvverify checks outputs only.
+    (cd "$HERE/../../.." && "$VERL_PY" -m tvverify save-graph --dump "$FINAL" --snapshots "$RUN/snapshots" \
+       --sandbox tvcache_workloads.bash.verify:ManagerSandbox \
+       --tool-call tvcache_workloads.bash.tool_call:BashToolCall \
+       --adapter tvcache_workloads.bash.verify:TerminalBenchAdapter \
+       --producer "train_pilot.sh $(basename "$RUN")" --out "$RUN/graph.json") 2>&1 | tee -a "$RUN/logs/run.txt" || true
   else
     echo "tvverify: off (VERIFY=0), so no snapshots are saved" | tee -a "$RUN/logs/run.txt"
   fi

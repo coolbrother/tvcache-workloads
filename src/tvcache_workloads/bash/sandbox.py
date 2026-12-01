@@ -39,6 +39,7 @@ import base64
 import json
 import time
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Callable, ClassVar, Optional
 
 from tvclient import Sandbox, TestToolCall, ToolCall
@@ -66,6 +67,9 @@ SNAPSHOT_MODES = ("cold", "parked")
 # "hello-world::exp1" runs task hello-world under its own cache tree.
 NAMESPACE_SEPARATOR = "::"
 DEFAULT_MANAGER_URL = "http://127.0.0.1:9901"
+# The records file the manager's /save_snapshots writes (container-manager-public
+# rlhf_server/snapshot/snapshot_store.py RECORDS_FILE).
+SAVED_RECORDS = "snapshots.json"
 
 
 def shell_line(command: str) -> str:
@@ -141,10 +145,52 @@ class TerminalBenchSandbox(Sandbox):
     def with_config(cls, config: SandboxConfig) -> type:
         return type(cls.__name__, (cls,), {"config": config})
 
+    @classmethod
+    def _manager(cls) -> ManagerClient:
+        return ManagerClient(cls.config.manager_url, cls.config.timeouts, cls.config.transport)
+
     def _client(self) -> ManagerClient:
-        return ManagerClient(
-            self.config.manager_url, self.config.timeouts, self.config.transport
-        )
+        return self._manager()
+
+    # ---- saved snapshots (tvverify's optional protocol, tvverify/snapshots.py):
+    # a training job saves its cold snapshots and ends; tvverify loads them
+    # into another manager, checks them and unloads them. Parked snapshots are
+    # running containers and cannot be saved.
+
+    @classmethod
+    async def save_snapshots(cls, directory: str) -> dict:
+        """The manager's /save_snapshots: records (snapshots.json), one archive
+        of the images and the task directories, written to `directory`."""
+        return await cls._manager().save_snapshots(str(directory))
+
+    @classmethod
+    def _saved_ids(cls, directory: str) -> list:
+        records = json.loads((Path(directory) / SAVED_RECORDS).read_text())
+        return [record["snapshot_id"] for record in records["snapshots"]]
+
+    @classmethod
+    async def load_snapshots(cls, directory: str) -> dict:
+        """/load_snapshots, with the manager's snapshot ids turned into the
+        cold handles a dump's sandbox_id holds."""
+        result = await cls._manager().load_snapshots(str(directory))
+        missing = set(result.get("missing", []))
+        loaded = [i for i in cls._saved_ids(directory) if i not in missing]
+        return {
+            "snapshots": result["snapshots"],
+            "missing": sorted(COLD_PREFIX + i for i in missing),
+            "handles": [COLD_PREFIX + i for i in loaded],
+        }
+
+    @classmethod
+    async def unload_snapshots(cls, directory: str) -> None:
+        """Deletes the loaded snapshots again (their images and records here);
+        `directory` keeps them for another check."""
+        client = cls._manager()
+        for snapshot_id in cls._saved_ids(directory):
+            try:
+                await client.delete_snapshot(snapshot_id)
+            except ManagerError:
+                pass  # not loaded, or already deleted
 
     def _emit(self, op: str, started: float, **details: object) -> None:
         if self.config.on_event is not None:

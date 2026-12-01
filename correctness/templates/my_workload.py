@@ -7,7 +7,8 @@
 REQUIRED: MyToolCall.to_dict, MySandbox.start/fork/execute/stop,
           MySandbox.equals (or state_digest), MyAdapter.tool_call_from_key,
           MyAdapter.tasks, MyAdapter.sample_rollouts (or scripted_paths).
-OPTIONAL: will_mutate_state, comparator_for, tool_class, digest_policy.
+OPTIONAL: will_mutate_state, comparator_for, tool_class, digest_policy,
+          MyToolCall.from_dict and the MySandbox snapshot hooks (for check-graph).
 """
 
 import random
@@ -30,6 +31,12 @@ class MyToolCall(ToolCall):
     def to_dict(self) -> dict:
         # TODO: everything that identifies the call, JSON-serializable.
         return {"name": self.name, "args": self.args}
+
+    @classmethod
+    def from_dict(cls, data: dict) -> ToolCall:
+        # Needed by check-graph --tool-call (it rebuilds calls from cache keys
+        # without an adapter): the inverse of to_dict.
+        return cls(data["name"], **data["args"])
 
     def will_mutate_state(self) -> bool:
         # OPTIONAL. True (the default) is always safe. Return False only for
@@ -70,6 +77,25 @@ class MySandbox(Sandbox):
         # {"components": {"fs": {"hash": "...", "strict": True}}} and delete
         # this method; the default equals() compares the strict hashes.
         raise NotImplementedError("MySandbox.equals (or state_digest)")
+
+    # OPTIONAL: saved snapshots, so a graph can be checked after the job that
+    # built it is gone (tvverify save-graph / check-graph --snapshots; see
+    # tvverify/snapshots.py). Delete these if your snapshots outlive the run.
+    #
+    # @classmethod
+    # async def save_snapshots(cls, directory: str) -> dict:
+    #     # TODO: write every snapshot to `directory`; return counts for the log
+    #     return {"snapshots": 0}
+    #
+    # @classmethod
+    # async def load_snapshots(cls, directory: str) -> dict:
+    #     # TODO: make the saved handles restorable here (start() on them works)
+    #     return {"snapshots": 0, "missing": [], "handles": []}
+    #
+    # @classmethod
+    # async def unload_snapshots(cls, directory: str) -> None:
+    #     # TODO: delete what load_snapshots loaded
+    #     ...
 
 
 class MyAdapter(WorkloadAdapter):

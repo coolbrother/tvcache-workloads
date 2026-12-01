@@ -10,6 +10,13 @@ check suites:
 
 check-graph runs the replay checks on a cache trie saved with DUMP_ALL (for
 example after each epoch of a training run), on a budget of nodes per task.
+Its inputs are the graph, the snapshots saved with it, a Sandbox class and a
+ToolCall class: given one by one, or named by a manifest that save-graph
+wrote (tvverify/bundle.py), so training and verification run separately:
+
+    python -m tvverify check-graph --bundle $RUN/graph.json
+    python -m tvverify check-graph --dump dump.json --snapshots snaps/ \
+        --sandbox my_pkg.env:MySandbox --tool-call my_pkg.env:MyCall
 
 Findings are bugs, noise (fresh replays of the same path disagree with each
 other, so the tool is nondeterministic) or inconclusive (the replay itself
@@ -20,7 +27,7 @@ import asyncio
 import importlib
 import json
 import random
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
@@ -149,11 +156,12 @@ async def _replay(
     replays: int,
     nodes: Optional[List[str]] = None,
     check_snapshots: bool = True,
+    snapshot_available=None,
     quiescent: bool = True,
 ) -> dict:
     # memoize=False: real sandboxes are not assumed deterministic.
     engine = ReplayEngine(adapter, task_id, memoize=False)
-    validator = OfflineValidator(adapter, engine, check_snapshots=check_snapshots)
+    validator = OfflineValidator(adapter, engine, check_snapshots=check_snapshots, snapshot_available=snapshot_available)
     report = await validator.run(graph, nodes=nodes, quiescent=quiescent)
     bugs, noise, inconclusive = await _classify(adapter, engine, report.findings, replays)
     replayed = report.checked.get("nodes_replayed", 0)
@@ -240,13 +248,19 @@ async def _cache_and_replay(adapter: WorkloadAdapter, args, results: List[dict])
     return status
 
 
-def _write_json(path: Optional[str], command: str, args, results: List[dict], status: int) -> None:
+def _write_json(path: Optional[str], command: str, args, results: List[dict], status: int,
+                inputs: Optional[dict] = None) -> None:
     if not path:
         return
-    out = {"schema": "tvverify-result/v1", "command": command, "adapter": args.adapter, "status": status, "tasks": results}
+    out = {"schema": "tvverify-result/v1", "command": command, "adapter": getattr(args, "adapter", None),
+           "status": status, "tasks": results}
     for key in ("dump", "max_replay_nodes", "seed", "replays"):
         if hasattr(args, key):
             out[key] = getattr(args, key)
+    if inputs is not None:
+        out["inputs"] = inputs
+        out["dump"] = inputs["dump"]
+        out["adapter"] = inputs.get("adapter") or out["adapter"]
     Path(path).write_text(json.dumps(out, indent=2))
 
 
@@ -270,10 +284,104 @@ def main(args) -> int:
     return status
 
 
+@dataclass
+class GraphInputs:
+    """What check-graph verifies: the graph (a DUMP_ALL file), the snapshots
+    saved with it, and the sandbox and tool-call implementations (inside an
+    adapter)."""
+
+    adapter: WorkloadAdapter
+    dump: Path
+    snapshots: Optional[Path]
+    record: dict  # for the result JSON
+
+
+def resolve_graph_inputs(args) -> GraphInputs:
+    """--bundle supplies defaults; flags given on the command line win."""
+    from tvverify.adapters.generic import GenericAdapter, load_class
+    from tvverify.bundle import read_manifest
+
+    bundle = read_manifest(args.bundle) if getattr(args, "bundle", None) else None
+
+    def pick(name: str, from_bundle=None):
+        value = getattr(args, name, None)
+        return value if value is not None else from_bundle
+
+    dump = pick("dump", bundle and str(bundle.dump))
+    adapter_spec = pick("adapter", bundle and bundle.adapter)
+    sandbox_spec = pick("sandbox", bundle and bundle.sandbox)
+    tool_call_spec = pick("tool_call", bundle and bundle.tool_call)
+    compare = pick("compare", bundle and bundle.compare) or "exact"
+    snapshots = pick("snapshots", bundle and bundle.snapshots and str(bundle.snapshots))
+    if not dump:
+        raise SystemExit("check-graph needs --dump or --bundle")
+    if adapter_spec:
+        adapter = load_adapter(adapter_spec)
+        # a sandbox or tool-call class given on its own replaces the adapter's
+        if sandbox_spec:
+            adapter.sandbox_class = load_class(sandbox_spec)
+        if tool_call_spec:
+            adapter.tool_call_class = load_class(tool_call_spec)
+    elif sandbox_spec and tool_call_spec:
+        adapter = GenericAdapter(load_class(sandbox_spec), load_class(tool_call_spec), comparator=compare)
+    else:
+        raise SystemExit("check-graph needs --adapter, or both --sandbox and --tool-call (or a --bundle naming them)")
+    record = {
+        "bundle": str(bundle.path) if bundle else None,
+        "dump": str(dump),
+        "adapter": adapter_spec,
+        "sandbox": sandbox_spec or f"{adapter.sandbox_class.__module__}:{adapter.sandbox_class.__qualname__}",
+        "tool_call": tool_call_spec or f"{adapter.tool_call_class.__module__}:{adapter.tool_call_class.__qualname__}",
+        "compare": None if adapter_spec else compare,
+        "snapshots": str(snapshots) if snapshots else None,
+    }
+    return GraphInputs(adapter, Path(dump), Path(snapshots) if snapshots else None, record)
+
+
+async def _load_snapshots(inputs: GraphInputs, no_snapshots: bool):
+    """(check snapshots?, which handles are available, why not) after loading
+    the saved snapshots, when there are any."""
+    from tvverify import snapshots as saved
+
+    record = inputs.record
+    if no_snapshots:
+        record["snapshot_fallback_reason"] = "--no-snapshots"
+        return False, None
+    if inputs.snapshots is None:
+        return True, None  # whatever snapshots are still live
+    sandbox_class = inputs.adapter.sandbox_class
+    reason = None
+    if not inputs.snapshots.exists():
+        reason = f"no snapshot directory {inputs.snapshots}"
+    elif not saved.supports(sandbox_class):
+        reason = f"{sandbox_class.__name__} has no load_snapshots(), so saved snapshots cannot be used"
+    else:
+        try:
+            loaded = await saved.load(sandbox_class, str(inputs.snapshots))
+        except Exception as error:
+            reason = f"snapshots did not load: {type(error).__name__}: {str(error)[:200]}"
+        else:
+            record["snapshots_loaded"] = loaded.count
+            record["snapshots_missing"] = loaded.missing
+            if loaded.count:
+                print(f"snapshots: {loaded.count} loaded from {inputs.snapshots}"
+                      + (f", {len(loaded.missing)} could not be" if loaded.missing else ""))
+                return True, loaded.available()
+            reason = f"no snapshots loaded from {inputs.snapshots}"
+    record["snapshot_fallback_reason"] = reason
+    print(f"snapshots: checking outputs only ({reason})")
+    return False, None
+
+
 def main_graph(args) -> int:
     """check-graph: replay checks on a saved DUMP_ALL (JSON: task id -> trie)."""
-    adapter = load_adapter(args.adapter)
-    dump = json.loads(Path(args.dump).read_text())
+    from tvverify import snapshots as saved
+
+    inputs = resolve_graph_inputs(args)
+    adapter = inputs.adapter
+    if not inputs.dump.is_file():
+        raise SystemExit(f"no such dump: {inputs.dump}")
+    dump = json.loads(inputs.dump.read_text())
     tasks = args.task or sorted(dump)
     missing = [t for t in tasks if t not in dump]
     if missing:
@@ -282,19 +390,27 @@ def main_graph(args) -> int:
 
     async def go() -> int:
         status = 0
-        for task_id in tasks:
-            graph = from_dumpall({task_id: dump[task_id]}, adapter)[task_id]
-            nodes = select_nodes(graph, args.max_replay_nodes, args.seed)
-            # A dump taken during a run can hold leases (not quiescent), and
-            # its snapshots may be gone by now (--no-snapshots).
-            result = await _replay(
-                adapter, task_id, graph, replays=args.replays, nodes=nodes,
-                check_snapshots=not args.no_snapshots, quiescent=False,
-            )
-            results.append(result)
-            status |= bool(result["bugs"])
+        check_snapshots, available = await _load_snapshots(inputs, args.no_snapshots)
+        loaded = "snapshots_loaded" in inputs.record
+        try:
+            for task_id in tasks:
+                graph = from_dumpall({task_id: dump[task_id]}, adapter)[task_id]
+                nodes = select_nodes(graph, args.max_replay_nodes, args.seed)
+                # A dump taken during a run can hold leases (not quiescent).
+                result = await _replay(
+                    adapter, task_id, graph, replays=args.replays, nodes=nodes,
+                    check_snapshots=check_snapshots, snapshot_available=available, quiescent=False,
+                )
+                results.append(result)
+                status |= bool(result["bugs"])
+        finally:
+            if loaded and not getattr(args, "keep_snapshots", False):
+                try:
+                    await saved.unload(adapter.sandbox_class, str(inputs.snapshots))
+                except Exception as error:
+                    print(f"warning: loaded snapshots were not all unloaded: {error}")
         return status
 
     status = asyncio.run(go())
-    _write_json(args.json, "check-graph", args, results, status)
+    _write_json(args.json, "check-graph", args, results, status, inputs=inputs.record)
     return status

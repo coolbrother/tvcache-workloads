@@ -20,7 +20,9 @@ Opt-in nondeterminism (never used by the "exact" suite):
 
 import asyncio
 import itertools
+import json
 import random
+from pathlib import Path
 from typing import Dict, List, Optional, Set, Tuple
 
 from tvclient.sandbox import Sandbox
@@ -29,6 +31,7 @@ from tvclient.tool_call import TestToolCall, ToolCall
 from tvverify.digest.schema import DigestComponent, DigestPolicy, StateDigest
 
 STATEFUL_OPS = {"write", "append", "rm", "touch", "cd", "export", "tmpwrite", "stamp", "keygen", "spawn"}
+SAVED_SNAPSHOTS = "toyfs_snapshots.json"
 STATELESS_OPS = {"read", "ls", "printenv", "ps", "now", "tmpread"}
 
 
@@ -40,6 +43,12 @@ class ToyCall(ToolCall):
 
     def to_dict(self) -> dict:
         return {"op": self.op, "args": list(self.args)}
+
+    @classmethod
+    def from_dict(cls, data: dict) -> ToolCall:
+        if data == TestToolCall().to_dict():
+            return TestToolCall()
+        return cls(data["op"], *data["args"])
 
     def will_mutate_state(self) -> bool:
         return self.op in STATEFUL_OPS
@@ -67,6 +76,16 @@ class _State:
 
     def path(self, name: str) -> str:
         return self.cwd.rstrip("/") + "/" + name
+
+    def to_json(self) -> dict:
+        return {"files": self.files, "cwd": self.cwd, "env": self.env, "tmp": self.tmp, "procs": sorted(self.procs)}
+
+    @staticmethod
+    def from_json(data: dict) -> "_State":
+        state = _State()
+        state.files, state.cwd, state.env = dict(data["files"]), data["cwd"], dict(data["env"])
+        state.tmp, state.procs = dict(data["tmp"]), set(data["procs"])
+        return state
 
     def reward(self) -> float:
         from tvverify.digest.schema import sha256_json
@@ -207,6 +226,33 @@ class ToyFsSandbox(Sandbox):
 
     async def state_digest(self) -> Optional[dict]:
         return toy_digest(self.state, DEFAULT_POLICY).to_dict()
+
+    # ---- saved snapshots (tvverify/snapshots.py), so a trie can be checked
+    # after the process that built it is gone ----
+
+    @classmethod
+    async def save_snapshots(cls, directory: str) -> dict:
+        path = Path(directory)
+        path.mkdir(parents=True, exist_ok=True)
+        records = {handle: state.to_json() for handle, state in sorted(ToyFsSandbox.snapshots.items())}
+        (path / SAVED_SNAPSHOTS).write_text(json.dumps({"snapshots": records}, indent=1))
+        return {"snapshots": len(records)}
+
+    @classmethod
+    def _saved(cls, directory: str) -> Dict[str, dict]:
+        return json.loads((Path(directory) / SAVED_SNAPSHOTS).read_text())["snapshots"]
+
+    @classmethod
+    async def load_snapshots(cls, directory: str) -> dict:
+        records = cls._saved(directory)
+        for handle, data in records.items():
+            ToyFsSandbox.snapshots[handle] = _State.from_json(data)
+        return {"snapshots": len(records), "missing": [], "handles": sorted(records)}
+
+    @classmethod
+    async def unload_snapshots(cls, directory: str) -> None:
+        for handle in cls._saved(directory):
+            ToyFsSandbox.snapshots.pop(handle, None)
 
 
 DEFAULT_POLICY = DigestPolicy(
