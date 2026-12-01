@@ -135,6 +135,32 @@ class SQLiteSandbox(Sandbox):
         self._emit("execute", started, env_id=self.env_id)
         return result
 
+    async def equals(self, other: Sandbox) -> bool:
+        """Both live databases hold the same rows in every table (row order
+        ignored). tvverify's state checks and graph contraction use this."""
+        mine = self._require_live_path("compare")
+        theirs = other._require_live_path("compare")
+        return await asyncio.to_thread(self._table_rows, mine) == await asyncio.to_thread(
+            self._table_rows, theirs
+        )
+
+    @staticmethod
+    def _table_rows(path: Path) -> list:
+        connection = sqlite3.connect(path)
+        try:
+            tables = [
+                name
+                for (name,) in connection.execute(
+                    "SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name"
+                )
+            ]
+            return [
+                (table, sorted(connection.execute(f'SELECT * FROM "{table}"').fetchall(), key=repr))
+                for table in tables
+            ]
+        finally:
+            connection.close()
+
     async def stop(self) -> None:
         if self.env_id is None:
             return
