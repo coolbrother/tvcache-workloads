@@ -1,7 +1,7 @@
 """replay.py end to end: a real tvcache-rust server (started per replay) and
 tvclient's real executor and Contractor, on a small recording.
 
-Run: uv run pytest -m cache_integration tests/bash/cache_integration/test_replay.py
+Run: uv run pytest -m cache_integration tests/bash/cache_integration/test_replay_server.py
 (needs a tvcache-rust build, found next to this checkout or in TVCACHE_RUST_DIR)
 """
 

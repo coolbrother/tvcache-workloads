@@ -42,6 +42,7 @@ the recording got for that exact call (wrong_hits).
 
 import argparse
 import asyncio
+import contextlib
 import dataclasses
 import hashlib
 import json
@@ -435,32 +436,64 @@ def graph_depth(task_dump: Optional[dict]) -> int:
     return depth(task_dump["root"]) - 1
 
 
+def free_port() -> int:
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+def wait_for_port(port: int, process: subprocess.Popen, what: str, seconds: float) -> None:
+    deadline = time.time() + seconds
+    while time.time() < deadline:
+        if process.poll() is not None:
+            raise SystemExit(f"{what} exited with {process.returncode}")
+        try:
+            socket.create_connection(("127.0.0.1", port), timeout=1).close()
+            return
+        except OSError:
+            time.sleep(0.5)
+    process.terminate()
+    raise SystemExit(f"{what} is not listening on {port} after {seconds:.0f} s")
+
+
+class EmbeddingService:
+    """embedding.py's service in its own Python (the models need a newer
+    transformers than veRL's environment has), as a training run starts it."""
+
+    def __init__(self, python: Path, name: str, log: Path):
+        self.python, self.name, self.log, self.port = Path(python), name, Path(log), free_port()
+        self.process: Optional[subprocess.Popen] = None
+
+    def __enter__(self) -> "EmbeddingService":
+        script = Path(__file__).resolve().parent / "embedding.py"
+        self.log.parent.mkdir(parents=True, exist_ok=True)
+        env = dict(os.environ, HF_HUB_DISABLE_PROGRESS_BARS="1", TOKENIZERS_PARALLELISM="false")
+        self.process = subprocess.Popen([str(self.python), str(script), "serve", self.name, "--port", str(self.port)],
+                                        stdout=self.log.open("w"), stderr=subprocess.STDOUT, env=env)
+        wait_for_port(self.port, self.process, f"the embedding service (see {self.log})", 900)
+        return self
+
+    def __exit__(self, *exc) -> None:
+        if self.process is not None and self.process.poll() is None:
+            self.process.terminate()
+            self.process.wait(timeout=30)
+
+
 class Server:
     """A fresh tvcache-rust server on a free port, for one replay."""
 
     def __init__(self, binary: Path, eviction_policy: str = "none"):
         self.binary, self.eviction_policy = Path(binary), eviction_policy
         self.process: Optional[subprocess.Popen] = None
-        with socket.socket() as sock:
-            sock.bind(("127.0.0.1", 0))
-            self.port = sock.getsockname()[1]
+        self.port = free_port()
 
     def __enter__(self) -> "Server":
         self.process = subprocess.Popen(
             [str(self.binary), f"--port={self.port}", f"--eviction-policy={self.eviction_policy}"],
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )
-        deadline = time.time() + 30
-        while time.time() < deadline:
-            if self.process.poll() is not None:
-                raise SystemExit(f"{self.binary} exited with {self.process.returncode}")
-            try:
-                socket.create_connection(("127.0.0.1", self.port), timeout=1).close()
-                return self
-            except OSError:
-                time.sleep(0.2)
-        self.__exit__()
-        raise SystemExit(f"{self.binary} is not listening on {self.port}")
+        wait_for_port(self.port, self.process, str(self.binary), 30)
+        return self
 
     def __exit__(self, *exc) -> None:
         if self.process is not None and self.process.poll() is None:
@@ -522,6 +555,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     run.add_argument("--snapshot-threshold", default="1.0", help="seconds, or 'adaptive' (the run's SNAPSHOT_THRESHOLD)")
     run.add_argument("--server-binary", type=Path, default=None)
     run.add_argument("--eviction-policy", default="none")
+    run.add_argument("--embed-python", type=Path, default=os.environ.get("EMBED_PY") or None,
+                     help="a Python with sentence-transformers to run the embedding service in "
+                          "(default $EMBED_PY; unset = load the model in this process)")
     cmp = sub.add_parser("compare", help="a table of replays")
     cmp.add_argument("replays", nargs="+", type=Path)
     args = parser.parse_args(argv)
@@ -538,8 +574,15 @@ def main(argv: Optional[List[str]] = None) -> int:
           f"{recording.executed} executed commands ({recording.digests} with a digest)")
     if config.contraction and not recording.digests:
         print("warning: the recording has no digests, so contraction will never find two states equal")
-    with Server(args.server_binary or default_binary(), args.eviction_policy) as server:
-        summary = asyncio.run(replay(recording, args.out, server.port, config))
+    with contextlib.ExitStack() as stack:
+        embedder = None
+        if config.contraction and args.embed_python:
+            from tvcache_workloads.bash.embedding import RemoteEmbedder
+
+            service = stack.enter_context(EmbeddingService(args.embed_python, config.embedder, args.out / "embed.log"))
+            embedder = RemoteEmbedder(service.port)
+        server = stack.enter_context(Server(args.server_binary or default_binary(), args.eviction_policy))
+        summary = asyncio.run(replay(recording, args.out, server.port, config, embedder=embedder))
     print(json.dumps(summary, indent=2))
     return 0
 
