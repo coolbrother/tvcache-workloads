@@ -45,6 +45,8 @@ import asyncio
 import contextlib
 import dataclasses
 import hashlib
+import heapq
+import itertools
 import json
 import os
 import socket
@@ -56,7 +58,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import ClassVar, Dict, List, Optional, Tuple
 
-from tvclient import Sandbox, TestToolCall, ToolCall, TVCacheClient, TvcacheToolExecutor
+from tvclient import InsertResult, Sandbox, TestToolCall, ToolCall, TVCacheClient, TvcacheToolExecutor
 
 from tvcache_workloads.bash.state import strict_hashes
 from tvcache_workloads.bash.tool_call import BashToolCall
@@ -99,6 +101,7 @@ class Recording:
     steps: List[dict]  # {"step", "epoch", "begin", "end", "tasks"} in order
     control: List[dict]
     transitions: Dict[Tuple[str, str, str], Transition] = field(default_factory=dict)  # (task, state, key)
+    path_transitions: Dict[Tuple[str, tuple], Transition] = field(default_factory=dict)  # (task, exact path)
     path_values: Dict[Tuple[str, tuple], Optional[str]] = field(default_factory=dict)  # recorded value per exact path
     comparable: Dict[str, bool] = field(default_factory=dict)  # task -> contraction may compare it
     digests: int = 0
@@ -111,8 +114,11 @@ class Recording:
         blob = self.run / "trace" / "blobs" / sha[:2] / sha
         return blob.read_text() if blob.exists() else None
 
-    def transition(self, task: str, state: str, key: str) -> Optional[Transition]:
-        return self.transitions.get((task, state, key))
+    def transition(self, task: str, state: str, key: str, path: tuple = ()) -> Optional[Transition]:
+        """What `key` did in `state`; failing that, what it did at the end of
+        this exact call path (the same calls can reach slightly different
+        states from run to run, and the recording saw only one of them)."""
+        return self.transitions.get((task, state, key)) or self.path_transitions.get((task, path + (key,)))
 
 
 def read_jsonl(paths) -> List[dict]:
@@ -136,19 +142,26 @@ def load_recording(run: Path) -> Recording:
             recording.comparable[task] = learned.get("comparable", True)
 
     lookup_of: Dict[tuple, dict] = {}
-    path_state: Dict[Tuple[str, tuple], str] = {}
+    path_state: Dict[Tuple[str, tuple], str] = {}  # first state seen at the end of a path
+    rollout_state: Dict[Tuple[str, str, tuple], str] = {}  # the state a rollout itself reached there
     for event in sorted(trace, key=lambda e: e["t"]):
         key = (event["task"], event["rollout"], event["idx"])
         if event["type"] == "lookup":
             lookup_of[key] = event
             recording.lookups.append(event)
+        elif event["type"] == "return":
+            if key in lookup_of:
+                lookup_of[key]["returned"] = event["t"]
         elif event["type"] == "executed":
             lookup = lookup_of.get(key)
             if lookup is None:
                 continue
             task, depth = event["task"], event["depth"]
             path = tuple(lookup["path"][:depth])
-            parent = path_state.get((task, path[:-1]), ROOT if depth == 1 else path_name(path[:-1]))
+            # The rollout's own state before this call; if it resumed from
+            # another rollout's snapshot, the first state seen on that path.
+            parent = rollout_state.get((task, event["rollout"], path[:-1])) or path_state.get(
+                (task, path[:-1]), ROOT if depth == 1 else path_name(path[:-1]))
             recording.executed += 1
             if event["key"] == TEST_KEY:
                 state = parent  # the tests change nothing a later call sees
@@ -157,9 +170,11 @@ def load_recording(run: Path) -> Recording:
                 recording.digests += state is not None
                 state = state or path_name(path)
             path_state.setdefault((task, path), state)
+            rollout_state[(task, event["rollout"], path)] = state
             if not event.get("failed"):
                 recording.path_values.setdefault((task, path), event["value_sha"])
             transition = Transition(event["value_sha"], state, event["runtime_s"])
+            recording.path_transitions.setdefault((task, path), transition)
             known = recording.transitions.setdefault((task, parent, event["key"]), transition)
             recording.conflicts += (known.value_sha, known.state) != (transition.value_sha, transition.state)
     return recording
@@ -207,12 +222,14 @@ class RecordedSandbox(Sandbox):
     clock: ClassVar[VirtualClock]
     live: ClassVar[Dict[str, str]]
     snapshots: ClassVar[Dict[str, str]]
+    paths: ClassVar[Dict[str, tuple]]  # env id -> the stateful calls that led to it
     counts: ClassVar[Dict[str, int]]
 
     @classmethod
     def configured(cls, recording: Recording, clock: VirtualClock) -> type:
         return type(cls.__name__, (cls,), {
-            "recording": recording, "clock": clock, "live": {}, "snapshots": {}, "counts": defaultdict(int),
+            "recording": recording, "clock": clock, "live": {}, "snapshots": {}, "paths": {},
+            "counts": defaultdict(int),
         })
 
     def _state(self) -> str:
@@ -220,23 +237,28 @@ class RecordedSandbox(Sandbox):
 
     async def start(self) -> None:
         if self.env_id is None:
-            state = ROOT
+            state, path = ROOT, ()
         else:
-            state = type(self).snapshots[self.env_id]
+            state, path = type(self).snapshots[self.env_id], type(self).paths[self.env_id]
         self.env_id = f"rec-live:{uuid.uuid4().hex}"
         type(self).live[self.env_id] = state
+        type(self).paths[self.env_id] = path
         self.counts["starts"] += 1
 
     async def fork(self) -> "RecordedSandbox":
         handle = f"rec-snap:{uuid.uuid4().hex}"
         type(self).snapshots[handle] = self._state()
+        type(self).paths[handle] = type(self).paths[self.env_id]
         self.counts["snapshots"] += 1
         return type(self)(task_name=self.task_name, env_id=handle)
 
     async def execute(self, tool_call: ToolCall) -> str:
         key = tool_call.serialize()
-        transition = self.recording.transition(self.task_name, self._state(), key)
+        path = type(self).paths[self.env_id]
+        transition = self.recording.transition(self.task_name, self._state(), key, path)
         self.counts["executed"] += 1
+        if tool_call.will_mutate_state():
+            type(self).paths[self.env_id] = path + (key,)
         if transition is None:
             self.counts["missing"] += 1
             # Unknown from here on: equal to nothing (the executor drops it anyway).
@@ -251,6 +273,7 @@ class RecordedSandbox(Sandbox):
         if self.env_id is not None:
             type(self).live.pop(self.env_id, None)
             type(self).snapshots.pop(self.env_id, None)
+            type(self).paths.pop(self.env_id, None)
             self.env_id = None
 
     async def equals(self, other: "RecordedSandbox") -> bool:
@@ -337,6 +360,34 @@ async def replay(recording: Recording, out: Path, port: int, config: Config, hos
     last_lookup: Dict[str, int] = {}
     for i, lookup in enumerate(recording.lookups):
         last_lookup[lookup["rollout"]] = i
+
+    # Lookups run one at a time, but in the recording a call's result reached
+    # the cache only when it returned: a sibling that looked the same call up
+    # while it ran missed. So a lookup's inserts are held until the replay
+    # passes the recorded time of its return, and sent on one shared client
+    # (a rollout's own client closes after its last lookup). The executor is
+    # told they went in; a refused one shows only on the server.
+    flusher = TVCacheClient(host, port)
+    await flusher.connect()
+    held: List[tuple] = []  # heap of (visible at, order, args, kwargs)
+    order = itertools.count()
+    visible = {"at": None}  # the replayed lookup's recorded return time
+
+    async def flush(until: float) -> None:
+        while held and held[0][0] <= until:
+            _, _, args, kwargs = heapq.heappop(held)
+            await flusher.insert(*args, **kwargs)
+
+    def holding(insert):
+        async def insert_when_returned(*args, **kwargs):
+            if visible["at"] is None or visible["at"] <= now["t"]:
+                return await insert(*args, **kwargs)
+            heapq.heappush(held, (visible["at"], next(order), args, kwargs))
+            counts["held_inserts"] += 1
+            return InsertResult(value_inserted=True, sandbox_inserted=True)
+        return insert_when_returned
+
+    counts = {"held_inserts": 0}
     executors: Dict[str, TvcacheToolExecutor] = {}
     control: List[dict] = []
     wrong, hits, missing_before = 0, 0, 0
@@ -353,6 +404,8 @@ async def replay(recording: Recording, out: Path, port: int, config: Config, hos
             while position < len(recording.lookups) and recording.lookups[position]["t"] < until:
                 lookup = recording.lookups[position]
                 now["t"] = lookup["t"]
+                await flush(lookup["t"])
+                visible["at"] = lookup.get("returned")
                 task, rollout = lookup["task"], lookup["rollout"]
                 tasks_seen.add(task)
                 executor = executors.get(rollout)
@@ -361,6 +414,7 @@ async def replay(recording: Recording, out: Path, port: int, config: Config, hos
                                                    observer=recorder, **extra)
                     executor.rollout_id = rollout
                     await executor.client.connect()
+                    executor.client.insert = holding(executor.client.insert)
                     executors[rollout] = executor
                 executor.total_calls = lookup["idx"] - 1  # the recorded lookup index
                 try:
@@ -378,6 +432,8 @@ async def replay(recording: Recording, out: Path, port: int, config: Config, hos
                 position += 1
             end = step["end"] if step["end"] is not None else now["t"]
             now["t"] = end
+            visible["at"] = None
+            await flush(float("inf"))  # every rollout of the step has returned by its end
             control.append({"t": end, "event": "end", "step": step["step"], "epoch": step["epoch"],
                             "tasks": step["tasks"], "last": number == len(steps) - 1})
             if contractor is not None:
@@ -407,6 +463,7 @@ async def replay(recording: Recording, out: Path, port: int, config: Config, hos
             await executor.close()
         if contractor is not None:
             await contractor.close()
+        await flusher.close()
         tvclient.executor.time = real_time
 
     with (out / "control.jsonl").open("w") as handle:
@@ -418,7 +475,7 @@ async def replay(recording: Recording, out: Path, port: int, config: Config, hos
         "commands_run": sandbox_class.counts["executed"], "missing": sandbox_class.counts["missing"],
         "snapshots": sandbox_class.counts["snapshots"], "recording_digests": recording.digests,
         "recording_executed": recording.executed, "recording_conflicts": recording.conflicts,
-        "seconds": round(time.time() - started, 1),
+        "held_inserts": counts["held_inserts"], "seconds": round(time.time() - started, 1),
     }
     (out / "replay.json").write_text(json.dumps(summary, indent=2))
     return summary
