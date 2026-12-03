@@ -234,7 +234,7 @@ start_services() {
   fi
   MANAGER_REPO="$TVROOT/container-manager-public" bash "$WORKLOADS/bash/scripts/start_manager.sh" > "$RUN/logs/manager.log" 2>&1 & PIDS+=($!)
   if [[ "$TVCACHE_USE_CACHE" == 1 && "$MODE" != prebuild ]]; then wait_for_port "$TVCACHE_PORT" 60 "tvcache" || return 1; fi
-  wait_for_port "$FLASK_PORT" 600 "container manager" || return 1
+  wait_for_port "$FLASK_PORT" "${MANAGER_WAIT:-1800}" "container manager" || return 1   # slow scratch can take 10+ min
 
   if [[ "$MODE" == prebuild ]]; then
     # Builds every task image once through the manager, to find tasks that do
@@ -254,7 +254,7 @@ start_services() {
       --manager-url "$TVCACHE_MANAGER_URL" --interval "${DUMP_INTERVAL:-600}" ${bank[@]+"${bank[@]}"} \
       > "$RUN/logs/sidecar.log" 2>&1 &
     SIDECAR=$!
-    if [[ "$FORK_BANK" == 1 ]]; then wait_for_port "$TVCACHE_CONTROL_PORT" 120 "fork bank control port" || return 1; fi
+    if [[ "$FORK_BANK" == 1 ]]; then wait_for_port "$TVCACHE_CONTROL_PORT" 600 "fork bank control port" || return 1; fi
   fi
 
   # 3. contraction: calibrate the state comparison per task, then start the
@@ -286,7 +286,7 @@ connect_to_server() {
   local waited=0
   until [[ -s "$RUN/server.ready" ]]; do
     if [[ -e "$RUN/server.failed" ]]; then echo "server failed: $(cat "$RUN/server.failed")" >&2; exit 1; fi
-    (( waited >= ${SERVER_WAIT:-1800} )) && { echo "no $RUN/server.ready after $waited s" >&2; exit 1; }
+    (( waited >= ${SERVER_WAIT:-3600} )) && { echo "no $RUN/server.ready after $waited s" >&2; exit 1; }
     sleep 10; waited=$(( waited + 10 ))
   done
   local host; host="$(cat "$RUN/server.ready")"
