@@ -76,6 +76,22 @@ VERL_PKG="$WORKLOADS/src/tvcache_workloads/bash/verl"
 case "$ROLE" in all|server|client) ;; *) echo "ROLE must be all, server or client, not '$ROLE'" >&2; exit 2 ;; esac
 [[ "$MODE" != prebuild || "$ROLE" == all ]] || { echo "MODE=prebuild runs with ROLE=all" >&2; exit 2; }
 mkdir -p "$RUN/logs"
+
+# When $SCRATCH is slow at opening many small files, Python processes start
+# so slowly that Ray's 30 s raylet and metrics-agent waits run out. If
+# $TVROOT/verl-env.tar exists (tar -cf verl-env.tar verl-env, from $TVROOT),
+# unpack it into node-local /tmp (memory) once and run Python from there.
+# STAGE_ENV=0 skips this. The conda env finds its packages from its own
+# location, and editable installs still point at the checkouts on $SCRATCH.
+if [[ "${STAGE_ENV:-1}" == 1 && -f "$TVROOT/verl-env.tar" && "$VERL_PY" == "$TVROOT/verl-env/bin/python" ]]; then
+  stage="/tmp/$USER-tvcache"
+  if [[ ! -x "$stage/verl-env/bin/python" ]]; then
+    started=$SECONDS
+    mkdir -p "$stage.tmp" && tar -xf "$TVROOT/verl-env.tar" -C "$stage.tmp" && mv "$stage.tmp" "$stage"
+    echo "staged verl-env into $stage in $(( SECONDS - started )) s" | tee -a "$RUN/logs/run.txt"
+  fi
+  export VERL_PY="$stage/verl-env/bin/python"
+fi
 export TVCACHE_NAMESPACE="$(basename "$RUN")"   # a fresh trie per run
 export TVCACHE_COMMAND_TIMEOUT="$COMMAND_TIMEOUT"
 # Fixed snapshot threshold (seconds of un-snapshotted runtime), so misses go
