@@ -24,8 +24,8 @@ PIP_CACHE_DIR="$STAGE/pip-cache" CONDA_PKGS_DIRS="$STAGE/conda-pkgs" \
 PY="$STAGE/verl-env/bin/python"
 
 # Editable installs point at the checkouts on $SCRATCH and are added after,
-# and nersc-* packages (site tools, not on PyPI) are left out;
-# without dependencies; everything else is pinned by the freeze.
+# without dependencies; nersc-* packages (site tools, not on PyPI) are left
+# out; everything else is pinned by the freeze.
 grep -vE '^(-e |#)| @ file://|^nersc-' "$FREEZE" > "$STAGE/requirements.txt"
 export PIP_CACHE_DIR="$STAGE/pip-cache"
 "$PY" -m pip install -q --upgrade pip
